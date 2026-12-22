@@ -13,6 +13,8 @@
 //              building instead. C36 QA: near the building a melee monster walks to its own free place on a ring round
 //              it (thinkRing / ringDirection), so a crowd spreads round the walls instead of queueing at one corner;
 //              C48: blocked on the way there (no progress for coreSlotStuckSeconds) it goes round the crowd on the outside
+//              [C169] Defense: on the way (before that ring / the strike distance of its mech) it keeps its own lane across
+//              the way and overtakes slower ones (monsterSteer.js, sim.monsters.steer; null in Monster Hunter / Steelfront)
 //   attack   - in reach: 'windup' (visible, attack.windup s; it turns to its target) -> the strike at the start of
 //              'attack' (rules.defense.strikeSeconds) -> 'recover' (attack.recover s, helpless) -> walk. Melee hits the
 //              target (area attacks: every mech and the building) inside reach and attack.arcDeg in front; acid / plasma
@@ -22,7 +24,7 @@
 //   spacing  - monsters push themselves apart (spatial hash), out of obstacles and out of mechs (heavy ones push mechs
 //              aside instead: mech.js collideBody). C31 QA: a striking monster is anchored (those behind give way and
 //              slide round it), light melee monsters keep their strike distance - mechGapMargin from every mech
-//   death    - 'dying' for rules.defense.dyingSeconds (not hittable, the view plays its death), then the slot is free
+//   death    - 'dying' for dyingSecondsOf (not hittable, the view plays its death), then the slot is free
 //
 // sim.monsters = { list, capacity, team, nextId, active, grid, mechFlow } (see createMonsterPool); monster fields: see
 // createMonster.
@@ -37,17 +39,19 @@ import { flowDirection, distToBox, STRUCTURE_KIND } from './defenseWorld.js';
 import { damageMechByMonster, MONSTER_HIT, shieldRaisedAt, raisedShieldCover } from './damage.js';   // [C108] shieldRaisedAt: hook bit RAISED, [C112] raisedShieldCover: the pull
 import { damageCore } from './core.js';
 import { createMechFlow, resetMechFlow, stepMechFlow, mechFlowWanted, mechFlowDirection } from './mechFlow.js';
-import { dropCrystal } from './crystals.js';                                                         // block C74
+import { createSteer, resetSteer, resetSteerSlot, steerStep, steerRest, wedged } from './monsterSteer.js';   // [C169] passing, lanes (Defense)
+import { dropCrystal } from './crystals.js';                                                       // block C74
 import { damageStructure, structureOfObstacle, structureInWay, TARGET_STRUCTURE } from './structures.js';            // block C74
 import { collideBarriers, clampToIsland, clampToShore, insideWater, inDeepWater, deepRadiusAt, shoreRadiusAt, islandRayLimit }
   from './barriers.js';   // block C75, [C107], [C112], [C134] the irregular deep edge
 import { SIG, SIG_END, HUNT_HOOK_HEAD2, sigActive, sigHidden, sigBody, sigOfHead } from './monsterSig.js';   // [C112 round 3]
 import { createPoseState, resetPose, stepMonsterPose, holdSpot } from './monsterPose.js';   // [C157] the weak spots on the moving body
 import { noteMonsterHit } from './steelfrontAssist.js';   // [C148] Steelfront jungle assists (leaf module)
+import { monsterArmor } from './armorMods.js';            // [C180] armour ignored / shot off (leaf module)
 import { RSIG, WHIFF, huntAtk, anySigEnabled, clearMechStatus } from './monsterSig.js';                   // [C113]
 import { createRangedFx, resetRangedFx, rangedStrike, stepBeam, endBeam, stepRangedFx, rangedProjectileHit } from './monsterRanged.js';   // [C113] functions only: nothing runs at load
-import { HUNT_ATTACK, SIG_KIND } from './defenseWorld.js';                                           // [C107], [C112]
-import { knockMech, feetOf, stopActive, ACT_MOVE } from './activeAbilities.js';                      // [C107] (functions only: import cycle safe), [C109] stopActive
+import { HUNT_ATTACK, SIG_KIND, ARRIVAL } from './defenseWorld.js';                                  // [C107], [C112], [C166]
+import { knockMech, feetOf, stopActive, ACT_MOVE, landsSoftly } from './activeAbilities.js';         // [C107] (functions only: import cycle safe), [C109] stopActive, [C166] landsSoftly
 import { setMechFacing } from './mech.js';                                                           // [C109] (function only: import cycle safe)
 
 // [C107] Monster Hunter attacks (types with type.hunt: data/hunter.json attacks[] bite / leap / ranged + agility; see
@@ -96,6 +100,7 @@ export const TARGET_CORE = -1;
 const STUN_SNAP = 1e-6;   // [C85] stun left within this of 0 counts as over (float sums of dt)
 
 const EPS = 1e-6;
+const WALL_TOUCH = 1e-3;   // [C169] m: a body this deep in a wall only touches it
 const NONE = -1;          // empty spatial hash cell / list end
 // WHIFF (MONSTER_ATTACK.b: the strike hit nothing) comes from monsterSig.js ([C113 round 2]: shared with monsterRanged.js)
 const SLIDE_EPS = 0.05;   // slideRound: |sin| of the angle off "right behind" below this = no side (slot order picks one)
@@ -120,6 +125,7 @@ function resetHunt(m) {
   m.coolMul = 1;   // [C134]
   m.sig = 0; m.sigT = 0; m.sigCool = 0; m.sigHp = 0; m.sigTarget = -1;   // [C112]
   m.sigX = 0; m.sigZ = 0; m.sigVX = 0; m.sigVZ = 0; m.sigLen = 0; m.sigHits = 0; m.sigCrash = false;
+  m.sigArrive = false;   // [C166]
 }
 
 function createMonster(slot, maxAttacks = 1) {
@@ -197,6 +203,7 @@ function createMonster(slot, maxAttacks = 1) {
     sigLen: 0,              // pull: m left of the tentacles' flight
     sigHits: 0,             // roll: bit mask of the mechs already hit
     sigCrash: false,        // roll: the lane ends at an obstacle
+    sigArrive: false,       // [C166] burrow: its arrival into the wave (spawned in the sea, comes up among the mechs)
     // [C125] Steelfront jungle (camp mode, see "[C125] Camp mode" below; -1 / rest in Defense and Monster Hunter)
     camp: -1,               // index into sim.jungle.camps (its camp / den), -1 = no camp (Defense, Hunter)
     homeX: 0, homeZ: 0,     // its own spot at the camp
@@ -230,6 +237,9 @@ export function createMonsterPool(world, rules) {
   const half = world.arena.half;
   const cell = R.separationCell;
   const cols = Math.max(1, Math.ceil((2 * half) / cell));
+  const mechFlow = createMechFlow(world, rules, world.arena.mechSpawns.length);   // paths to the mechs (mechFlow.js)
+  const steer = createSteer(world, rules, list);   // [C169] passing and lanes (monsterSteer.js); null outside Defense
+  mechFlow.steer = steer;                          // ... its state goes into the hash with the fields
   return {
     list,
     capacity,
@@ -238,8 +248,10 @@ export function createMonsterPool(world, rules) {
     active: 0,              // slots in use (alive + dying), <= capacity
     maxRadius,
     grid: { cell, cols, origin: -half, head: new Int16Array(cols * cols).fill(NONE), next: new Int16Array(capacity) },
-    mechFlow: createMechFlow(world, rules, world.arena.mechSpawns.length),   // paths to the mechs (mechFlow.js)
+    mechFlow,
+    steer,
     fx: createRangedFx(world, rules),   // [C113] ranged signatures' zones and flyers (monsterRanged.js); null without their data
+    fling: createFling(world.arena.mechSpawns.length),   // [C166] mechs a burrow's burst threw into the air (host)
   };
 }
 
@@ -304,7 +316,36 @@ export function resetMonsterPool(pool) {
   pool.nextId = 1;
   pool.active = 0;
   resetMechFlow(pool.mechFlow);
+  if (pool.steer) resetSteer(pool.steer);   // [C169]
   resetRangedFx(pool.fx);   // [C113]
+  resetFling(pool.fling);   // [C166]
+}
+
+/** How long a killed monster of type t stays in 'dying' (s). R = rules.defense. The one place: the simulation and the view ask it */
+export function dyingSecondsOf(R, t) {
+  if (t.dyingSeconds > 0) return t.dyingSeconds;   // [C162] data/defense.json monsters.<id>.dyingSeconds
+  return t.hunt ? (R.hunter?.dyingSeconds ?? R.dyingSeconds) : R.dyingSeconds;
+}
+
+/**
+ * [C162] The slot of a corpse that gives way to a new monster, or -1: only types with their own (long) dyingSeconds, dead for
+ * R.dyingSeconds already - so a long death never holds a wave up more than the short one did. The longest dead of them
+ */
+function yieldingCorpse(sim) {
+  const list = sim.monsters.list, types = sim.world.defense.types, R = sim.rules.defense;
+  let slot = -1, longest = 0;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i], t = types[m.type];
+    if (!m.active || m.alive || !t || !(t.dyingSeconds > 0)) continue;
+    const dead = t.dyingSeconds - m.timer;
+    if (dead >= R.dyingSeconds && dead > longest) { longest = dead; slot = i; }
+  }
+  return slot;
+}
+
+/** [C162] Is there a slot for one more monster (a free one, or a corpse that gives way)? */
+export function roomForMonster(sim) {
+  return sim.monsters.active < sim.monsters.capacity || yieldingCorpse(sim) >= 0;
 }
 
 /**
@@ -318,7 +359,11 @@ export function spawnMonster(sim, typeIndex, tierIndex, x, z, yaw, portal, hpMul
   for (let i = 0; i < list.length; i++) {
     if (!list[i].active) { slot = i; break; }
   }
-  if (slot < 0) return -1;
+  if (slot < 0) {
+    slot = yieldingCorpse(sim);   // [C162]
+    if (slot < 0) return -1;
+    list[slot].active = false; list[slot].y = 0; pool.active--;
+  }
   const def = sim.world.defense;
   const R = sim.rules.defense;
   const t = def.types[typeIndex];
@@ -346,6 +391,7 @@ export function spawnMonster(sim, typeIndex, tierIndex, x, z, yaw, portal, hpMul
   for (let k = 0; k < atks.length && k < m.cool.length; k++) m.cool[k] = atks[k].firstCooldown ?? 0;
   m.side = (slot & 1) === 0 ? 1 : -1;
   resetPose(m.ps, m.id, slot, x, z, yaw, 0);   // [C157]
+  if (pool.steer) resetSteerSlot(pool.steer, slot, m.id, x, z);   // [C169]
   sigSpawn(m, t);   // [C112] (types with a signature only: its first cooldown, the dive's HP mark)
   m.camp = -1; m.homing = false; m.crumbN = 0; m.crumbHead = 0; m.homeBest = -1; m.homeStuck = 0;   // [C125] (the jungle sets its camp)
   pool.active++;
@@ -389,6 +435,7 @@ export function stepMonsters(sim, dt) {
   if (sim.world.defense.pin) stepPinProtect(sim, dt);   // [C109] Monster Hunter: protection after standing up
   if (sim.world.defense.sigOn) stepPulled(sim);         // [C112] a pulled mech whose monster let go is free
   if (sim.world.defense.sigOn) stepRangedFx(sim, dt);   // [C113] mech statuses, zones, flyers (before the monsters strike)
+  if (pool.fling.n > 0) stepFling(sim, dt);             // [C166] mechs a burst threw: the rest of the throw, the landing
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
     if (!m.active) continue;
@@ -423,7 +470,9 @@ function stepMonster(sim, m, dt) {
   if (m.thinkTimer <= 0) {
     m.thinkTimer += R.thinkSeconds;
     think(sim, m, t);
+    if (sim.monsters.steer) sim.monsters.steer.due[m.slot] = 1;   // [C169] a new plan at its next step
   }
+  if (sim.monsters.steer && m.state !== MONSTER_STATE.WALK) steerRest(sim.monsters.steer, m.slot);   // [C169]
   switch (m.state) {
     case MONSTER_STATE.WALK:
       walk(sim, m, t, dt);
@@ -1021,7 +1070,11 @@ function walk(sim, m, t, dt) {
   const R = sim.rules.defense;
   const flow = sim.world.defense.flow;
   const core = sim.core;
-  if (m.structure >= 0 && walkStructure(sim, m, t, dt)) return;   // C74: a structure it goes for
+  let room = 0;   // [C169] metres before the rules at its goal take over (ring, strike distance): steerStep only within them
+  if (m.structure >= 0 && walkStructure(sim, m, t, dt)) {          // C74: a structure it goes for
+    if (sim.monsters.steer) steerRest(sim.monsters.steer, m.slot);   // [C169]
+    return;
+  }
   if (m.camp >= 0 && m.target < 0) { walkHome(sim, m, t, dt); return; }   // [C125] jungle: back to / at its spot
   if (m.target >= 0) {
     const o = sim.mechs[m.target];
@@ -1039,6 +1092,7 @@ function walk(sim, m, t, dt) {
     if (m.direct || !mechFlowDirection(sim.monsters.mechFlow, m.target, m.x, m.z, dir)) {
       if (d > EPS) { dir.x = ox / d; dir.z = oz / d; } else flowDirection(flow, m.x, m.z, dir);
     }
+    room = d - reach;
   } else if (!core) {
     // [C105] Monster Hunter with no living mech: to the arena's centre (the flow field's goal), there it waits
     if (distToBox(m.x, m.z, sim.world.defense.goal) <= m.radius) return;
@@ -1054,9 +1108,21 @@ function walk(sim, m, t, dt) {
       return;
     }
     if (m.ringS >= 0 && core.alive) ringDirection(sim, m, dir);   // C36 QA: to its free place round the building
-    else flowDirection(flow, m.x, m.z, dir);
+    else {
+      flowDirection(flow, m.x, m.z, dir);
+      room = distToBox(m.x, m.z, sim.world.defense.core) - reach - (at.ranged ? 0 : R.coreSlotBand);
+    }
   }
   if (blockedByStructure(sim, m, t)) return;   // C74: a structure in its way gets the strike
+  const steer = sim.monsters.steer;
+  if (steer && room > 0) {   // [C169] Defense, on the way: lanes, passing (monsterSteer.js)
+    const mf = sim.monsters.mechFlow;
+    const chase = m.target >= 0;
+    const field = !chase ? flow : m.direct || mf.fields[m.target].goal < 0 ? null : mf.fields[m.target];
+    steerStep(sim, m, t, dir, field, chase ? mf.blocked : flow.blocked, room, dt);
+    return;
+  }
+  if (steer) steerRest(steer, m.slot);
   stepAlong(m, t, dt);
 }
 
@@ -1288,22 +1354,86 @@ function collide(sim, m, t) {
   pushOutOfObstacles(sim.world.arena, m, r, sim.rules.sim.gridCollideMargin);   // [C138 QA] grid; = the loop over obstacles
   collideBarriers(sim.world.arena, m, TEAM.MONSTERS, r);   // C75: the bunker's light barriers are solid for monsters
   separate(sim, m);
+  // [C169] Defense: nobody is pushed into a wall by the others (before: up to a whole radius in a crowd at a corner)
+  if (sim.monsters.steer) pushOutOfObstacles(sim.world.arena, m, r, sim.rules.sim.gridCollideMargin);
   if (!m.heavy) {
     const mechR = sim.rules.mech.radius;
     const gap = t.attack.ranged ? r : Math.max(r, r + t.attack.range * m.scale - R.mechGapMargin);   // [C115] x 1 in Defense
     const mechs = sim.mechs;
     // [C109 QA] a holding monster stands over its knocked-down mech: holdDist centre to centre (never closer)
     const held = m.state === MONSTER_STATE.BITE_HOLD ? m.strikeTarget : -1;
+    const freeX = m.x, freeZ = m.z;   // [C169] out of every wall here
+    let pushed = null;
     for (let i = 0; i < mechs.length; i++) {
       const o = mechs[i];
       if (!o.alive) continue;
       if (i === held) pushCircleOutOfCircle(m, Math.max(0, m.holdDist - mechR), o.x, o.z, mechR);
-      else pushCircleOutOfCircle(m, gap, o.x, o.z, mechR);
+      else if (pushCircleOutOfCircle(m, gap, o.x, o.z, mechR) && sim.monsters.steer) {
+        pushed = o;
+        slipFromWall(sim, m, o, gap, mechR);
+      }
+    }
+    if (pushed) {   // [C169] in a corner one wall pushes it into the next: then it slips out from where it was
+      pushOutOfObstacles(sim.world.arena, m, r, sim.rules.sim.gridCollideMargin);
+      if (inWall(sim.world.arena, m, r)) slipOut(sim, m, pushed, freeX, freeZ);
     }
   }
   const lim = sim.world.arena.half - r;
   m.x = m.x < -lim ? -lim : m.x > lim ? lim : m.x;
   m.z = m.z < -lim ? -lim : m.z > lim ? lim : m.z;
+}
+
+/** [C169] Circle m of radius r overlaps an obstacle (the passable ones do not count) */
+function inWall(arena, m, r) {
+  const obs = arena.obstacles;
+  const r2 = (r - WALL_TOUCH) * (r - WALL_TOUCH);
+  for (let i = 0; i < obs.length; i++) {
+    const o = obs[i];
+    if (o.pass) continue;
+    const dx = m.x < o.minX ? o.minX - m.x : m.x > o.maxX ? m.x - o.maxX : 0;
+    const dz = m.z < o.minZ ? o.minZ - m.z : m.z > o.maxZ ? m.z - o.maxZ : 0;
+    if (dx * dx + dz * dz < r2) return true;
+  }
+  return false;
+}
+
+/**
+ * [C169] Defense: m, cornered by mech o, goes back to (x, z) and from there one step along the axes (walls are boxes along
+ * them): the free step that takes it farthest from the mech; it stays when none does.
+ */
+function slipOut(sim, m, o, x, z) {
+  const step = sim.monsters.steer.S.slipSpeed * sim.dt;
+  let bx = x, bz = z, best = (x - o.x) * (x - o.x) + (z - o.z) * (z - o.z);
+  for (let k = 0; k < 4; k++) {
+    m.x = x + (k === 0 ? step : k === 1 ? -step : 0);
+    m.z = z + (k === 2 ? step : k === 3 ? -step : 0);
+    const d = (m.x - o.x) * (m.x - o.x) + (m.z - o.z) * (m.z - o.z);
+    if (d > best && !inWall(sim.world.arena, m, m.radius)) { best = d; bx = m.x; bz = m.z; }
+  }
+  m.x = bx; m.z = bz;
+}
+
+/**
+ * [C169] Defense: mech o has just pushed monster m away. When that put it into a wall, the wall wins: m goes back out and
+ * between the two it gives way sideways along the wall (the side it already stands on; exactly between them by its slot),
+ * until it is as far from the mech as it wants (before: pressed into the wall by up to its radius).
+ */
+function slipFromWall(sim, m, o, gap, mechR) {
+  const arena = sim.world.arena, margin = sim.rules.sim.gridCollideMargin;
+  const px = m.x, pz = m.z;
+  pushOutOfObstacles(arena, m, m.radius, margin);
+  const wx = m.x - px, wz = m.z - pz;   // out of the wall
+  const l = Math.sqrt(wx * wx + wz * wz);
+  if (l <= EPS) return;
+  const tx = -wz / l, tz = wx / l;      // along the wall
+  const dx = m.x - o.x, dz = m.z - o.z;
+  const min = gap + mechR;
+  const side = dx * tx + dz * tz, off = dx * wx / l + dz * wz / l;
+  const need = Math.sqrt(Math.max(0, min * min - off * off)) - Math.abs(side);   // along the wall to the wanted distance
+  if (need <= EPS) return;
+  const step = Math.min(need, sim.monsters.steer.S.slipSpeed * sim.dt) * (Math.abs(side) > EPS ? Math.sign(side) : m.slot & 1 ? 1 : -1);
+  m.x += tx * step;
+  m.z += tz * step;
 }
 
 /**
@@ -1331,7 +1461,10 @@ function separate(sim, m) {
         let s = share;
         let slide = false;
         if (m.anchor !== o.anchor) {
-          if (m.anchor) continue;   // anchored: holds its place
+          if (m.anchor) {           // anchored: holds its place
+            if (pool.steer) shooterYield(sim, m, o);   // [C169] Defense: a shooter lets a wedged one through
+            continue;
+          }
           s = 1; slide = true;      // free behind an anchored one: gives way and goes round it
         } else if (o.heavy && !m.heavy) s = 1;
         else if (m.heavy && !o.heavy) continue;
@@ -1352,6 +1485,21 @@ function separate(sim, m) {
       }
     }
   }
+}
+
+/**
+ * [C169] Defense: shooter m (ranged, anchored while it fires) closed a gap and free monster o is wedged behind it: m
+ * shuffles away from o at steer.shooterYield m/s while o is within steer.shooterGap of touching it. Melee ones never do.
+ */
+function shooterYield(sim, m, o) {
+  const st = sim.monsters.steer;
+  if (!sim.world.defense.types[m.type].attack.ranged || !wedged(st, o.slot)) return;
+  const dx = m.x - o.x, dz = m.z - o.z;
+  const d = Math.sqrt(dx * dx + dz * dz);
+  if (d <= EPS || d >= m.radius + o.radius + st.S.shooterGap) return;
+  const step = (st.S.shooterYield * sim.dt) / d;
+  m.x += dx * step;
+  m.z += dz * step;
 }
 
 /**
@@ -1439,6 +1587,7 @@ function stepHunter(sim, m, t, dt) {
       if (m.timer <= 0) { m.state = MONSTER_STATE.WALK; m.timer = 0; m.atk = -1; }
       break;
     case MONSTER_STATE.BITE_HOLD:   // [C109] holds its knocked-down mech and bites it
+      if (m.y < 0) riseHolding(sim, m, t, dt);   // [C166] it knocked the mech down as it came out of the ground
       stepHold(sim, m, t, dt);
       break;
     default: break;
@@ -2253,7 +2402,9 @@ function endSig(sim, m, reason, recover = 0) {
     m.sigTarget = -1;
     return;
   }
-  if (m.y < 0 && reason !== SIG_END.KILLED) m.y = 0;   // killed while sinking: fallDying brings it up
+  // killed while sinking: fallDying brings it up; [C166] knocking a mech down while it comes up: stepHunter brings it up
+  if (m.y < 0 && reason !== SIG_END.KILLED && !(reason === SIG_END.PINNED && was === SIG.BURROW_SURFACE)) m.y = 0;
+  m.sigArrive = false;
   m.heavy = t.heavy;
   if (m.state === MONSTER_STATE.ATTACK) {
     m.atk = -1;
@@ -2261,6 +2412,16 @@ function endSig(sim, m, reason, recover = 0) {
   }
   sigEvent(sim, m, SIG.NONE, 0, m.sigTarget, m.x, m.y, m.z, reason);
   m.sigTarget = -1;
+}
+
+/**
+ * [C166] A burrower that knocked a mech down as it burst out comes up the rest of the way while it holds it: at the speed
+ * its surfacing would have had (its hidden depth / surfaceSeconds), no jump to the ground
+ */
+function riseHolding(sim, m, t, dt) {
+  const g = t.sig;
+  const speed = g && g.surfaceSeconds > 0 ? -hiddenY(sim, m) / g.surfaceSeconds : Infinity;
+  m.y = m.y + speed * dt >= 0 ? 0 : m.y + speed * dt;
 }
 
 /** [C112] A dragged mech is free again (its pulledBy back to -1) */
@@ -2282,6 +2443,7 @@ function startSigBody(sim, m, t, o, phase, seconds) {
   m.sigHits = 0;
   m.sigCrash = false;
   m.dodgeT = 0; m.dodgeWant = false;
+  if (sim.monsters.steer) steerRest(sim.monsters.steer, m.slot);   // [C169] (Defense only) no walking meanwhile
   sigPhase(sim, m, t, phase, seconds, m.x, m.z);
 }
 
@@ -2342,13 +2504,10 @@ function stepSignature(sim, m, t, dt) {
     case SIG.ROLL: stepRoll(sim, m, t, g, dt); break;
     case SIG.ROLL_CRASH: if (over) endSig(sim, m, SIG_END.CRASH); break;
     case SIG.ROLL_UNCURL: if (over) endSig(sim, m, m.sigCrash ? SIG_END.CRASH : SIG_END.DONE); break;
-    case SIG.BURROW_DIG:
-      m.y = -(m.height + sim.rules.defense.hunter.signatures.hideMargin) * (g.digSeconds > 0 ? clamp01(1 - m.sigT / g.digSeconds) : 1);
-      if (over) { m.heavy = false; m.y = hiddenY(sim, m); sigPhase(sim, m, t, SIG.BURROW_UNDER, g.maxUnderSeconds, m.x, m.z); }
-      break;
+    case SIG.BURROW_DIG: stepDig(sim, m, t, g, dt, over); break;
     case SIG.BURROW_UNDER: stepUnder(sim, m, t, g, dt, over); break;
     case SIG.BURROW_WARN: if (over) surface(sim, m, t, g); break;
-    case SIG.BURROW_SURFACE: if (over) endSig(sim, m, SIG_END.DONE, g.recover); break;
+    case SIG.BURROW_SURFACE: stepRise(sim, m, g); if (over) endSig(sim, m, SIG_END.DONE, g.recover); break;
     case SIG.DIVE_RUN: stepDiveRun(sim, m, t, g, dt, over); break;
     case SIG.DIVE_SINK:
       m.y = -(m.height + sim.rules.defense.hunter.signatures.hideMargin) * (g.sinkSeconds > 0 ? clamp01(1 - m.sigT / g.sinkSeconds) : 1);
@@ -2490,18 +2649,63 @@ function stepRoll(sim, m, t, g, dt) {
 
 // ---- burrow
 
-/** Underground: after its mech (kept on the island) at underSpeed; at it (arriveDistance) or after maxUnderSeconds it warns */
+/**
+ * [C166] Share of its dive (0 .. 1) at sigT s left of BURROW_DIG: 0 while it crouches and scrapes (the first digCrouch of
+ * digSeconds), then 0 .. 1 while its head, fore legs and the rest go in
+ */
+function digDive(g, sigT) {
+  if (!(g.digSeconds > 0)) return 1;
+  const k = clamp01(1 - sigT / g.digSeconds);
+  return g.digCrouch < 1 ? clamp01((k - g.digCrouch) / (1 - g.digCrouch)) : (k >= 1 ? 1 : 0);
+}
+
+/**
+ * [C166] Digging in (BURROW_DIG): crouches and scrapes first (the pose track: fore legs in turn), then goes in head first,
+ * gliding digSlide x its radius ahead along its facing (kept in the arena) and down to its hidden depth (digEase: slowly at
+ * first). The nose-down pitch is the pose's (monsterPose.js burrowTilt): its weak spot follows the body into the ground.
+ */
+function stepDig(sim, m, t, g, dt, over) {
+  const S = sim.rules.defense.hunter.signatures;
+  const p = digDive(g, m.sigT);
+  if (p > 0 && g.digSlide > 0 && g.digCrouch < 1) {
+    const v = (g.digSlide * m.radius) / (g.digSeconds * (1 - g.digCrouch));
+    sigPt.x = m.x - Math.sin(m.yaw) * v * dt; sigPt.z = m.z - Math.cos(m.yaw) * v * dt;
+    clampArena(sim, m);
+    m.x = sigPt.x; m.z = sigPt.z;
+  }
+  m.y = hiddenY(sim, m) * Math.pow(p, S.digEase);
+  if (!over) return;
+  m.heavy = false;
+  m.y = hiddenY(sim, m);
+  // the arrival goes to the mechs in a fixed time (arrivalSeconds from its spawn), a burrow after its mech maxUnderSeconds
+  const under = m.sigArrive && g.arrivalSeconds > 0
+    ? Math.max(S.arrivalMinUnder, g.arrivalSeconds - g.digSeconds - g.warnSeconds) : g.maxUnderSeconds;
+  sigPhase(sim, m, t, SIG.BURROW_UNDER, under, m.x, m.z);
+}
+
+/**
+ * Underground: after its mech (kept on the island) at underSpeed; at it (arriveDistance) or after maxUnderSeconds it warns.
+ * [C166] The arrival goes to arrivalPoint instead (it moves with the mechs), at least so fast that it is there when its
+ * time runs out.
+ */
 function stepUnder(sim, m, t, g, dt, over) {
   const S = sim.rules.defense.hunter.signatures;
   const o = m.sigTarget >= 0 ? sim.mechs[m.sigTarget] : null;
-  if (o && o.alive) {
+  let go = false;
+  if (m.sigArrive) go = arrivalPoint(sim, m, g);
+  else if (o && o.alive) {
     sigPt.x = o.x; sigPt.z = o.z;
     const arena = sim.world.arena;
     if (arena.water) clampToShore(arena, sigPt, m.radius);   // [C159] the coast in that direction
     clampArena(sim, m);
+    go = true;
+  }
+  if (go) {
     const dx = sigPt.x - m.x, dz = sigPt.z - m.z;
     const d = Math.sqrt(dx * dx + dz * dz);
-    const step = g.underSpeed * dt;
+    let speed = g.underSpeed;
+    if (m.sigArrive && m.sigT > TIMER_SNAP) { const need = d / m.sigT; if (need > speed) speed = need; }
+    const step = speed * dt;
     if (d > step) { m.x += (dx / d) * step; m.z += (dz / d) * step; m.yaw = yawOf(dx, dz); } else { m.x = sigPt.x; m.z = sigPt.z; }
     if (d > S.arriveDistance + step && !over) return;
   } else if (!over) return;
@@ -2510,18 +2714,84 @@ function stepUnder(sim, m, t, g, dt, over) {
 }
 
 /**
+ * [C166] Where an arriving burrower comes up -> sigPt (true; false never: no living mech = the arena's centre): the middle
+ * of the largest group of living mechs - for every mech the mechs within arrivalSpread m of it, the most of them (the
+ * first mech on a tie), their average - so one mech alone = at it, mechs far apart = at one of them. Then on the land
+ * (its radius inside the coast), in the arena and out of the obstacles (its radius; the coast once more after that).
+ */
+function arrivalPoint(sim, m, g) {
+  const mechs = sim.mechs;
+  const r2 = g.arrivalSpread * g.arrivalSpread;
+  let best = -1, most = 0;
+  for (let i = 0; i < mechs.length; i++) {
+    const a = mechs[i];
+    if (!a.alive) continue;
+    let n = 0;
+    for (let j = 0; j < mechs.length; j++) {
+      const b = mechs[j];
+      if (!b.alive) continue;
+      const dx = b.x - a.x, dz = b.z - a.z;
+      if (dx * dx + dz * dz <= r2) n++;
+    }
+    if (n > most) { most = n; best = i; }
+  }
+  sigPt.x = 0; sigPt.z = 0;
+  if (best >= 0) {
+    const a = mechs[best];
+    let sx = 0, sz = 0;
+    for (let j = 0; j < mechs.length; j++) {
+      const b = mechs[j];
+      if (!b.alive) continue;
+      const dx = b.x - a.x, dz = b.z - a.z;
+      if (dx * dx + dz * dz <= r2) { sx += b.x; sz += b.z; }
+    }
+    sigPt.x = sx / most; sigPt.z = sz / most;
+  }
+  const arena = sim.world.arena;
+  if (arena.water) clampToShore(arena, sigPt, m.radius);
+  clampArena(sim, m);
+  pushOutOfObstacles(arena, sigPt, m.radius, sim.rules.sim.gridCollideMargin);
+  if (arena.water) clampToShore(arena, sigPt, m.radius);
+  return true;
+}
+
+/**
+ * [C166] The wave's arrival of a type with arrival 'burrow' (defense.js spawnHunt): at its spawn point (in the sea) it digs
+ * in at once (BURROW_DIG, then BURROW_UNDER to arrivalPoint) and comes up among the mechs with the usual warn circle. Its
+ * signature cooldown runs from here as after any burrow. False = no burrow in use for it now (it rises as the others).
+ */
+export function startArrival(sim, slot) {
+  const m = sim.monsters.list[slot];
+  const def = sim.world.defense;
+  const t = def.types[m.type];
+  if (t.arrival !== ARRIVAL.BURROW || !def.sigOn || !sigActive(def, t)) return false;
+  startSigBody(sim, m, t, null, SIG.BURROW_DIG, t.sig.digSeconds);
+  m.sigArrive = true;
+  return true;
+}
+
+/** [C166] Coming up (BURROW_SURFACE): from its hidden depth to the ground over surfaceSeconds (riseEase: fast, then slower) */
+function stepRise(sim, m, g) {
+  const k = g.surfaceSeconds > 0 ? clamp01(1 - m.sigT / g.surfaceSeconds) : 1;
+  m.y = hiddenY(sim, m) * Math.pow(1 - k, sim.rules.defense.hunter.signatures.riseEase);
+}
+
+/**
  * The burst out of the ground at its warn circle: every living mech on the ground within radius x its size (+ mech radius)
  * takes damage x (1 - falloff x distance share) and is thrown knockback x the same share away (as a leap's landing; may
- * knock down). MONSTER_LAND (b = -1), one MONSTER_ATTACK per mech reached.
+ * knock down). MONSTER_LAND (b = -1), one MONSTER_ATTACK per mech reached. [C166] The hit comes as it starts to come up
+ * (stepRise brings the body up after it); a mech it does not knock down flies up into the air too (flingMech).
  */
 function surface(sim, m, t, g) {
   const H = sim.rules.defense.hunter.attacks;
   const arena = sim.world.arena;
   const at = g.atk;
   const mechR = sim.rules.mech.radius;
-  m.y = 0;
+  m.y = hiddenY(sim, m);
   m.heavy = t.heavy;
+  m.sigArrive = false;
   sigPhase(sim, m, t, SIG.BURROW_SURFACE, g.surfaceSeconds, m.x, m.z);
+  if (sim.monsters.steer) resetSteerSlot(sim.monsters.steer, m.slot, m.id, m.x, m.z);   // [C169] (Defense only) somewhere else now
   const damage = at.damage * m.dmgMul * m.atkNorm;
   const radius = at.radius * m.scale;
   const reach = radius + mechR;
@@ -2543,10 +2813,104 @@ function surface(sim, m, t, g) {
     if (res === MONSTER_HIT.NONE) continue;
     hits++;
     huntHit(sim, m, at, o, res, damage * k, hx, hy, hz);
-    if (res === MONSTER_HIT.EVADED || !o.alive || o.protect > 0 || !(at.knockback > 0) || o.pinnedBy === m.slot) continue;
-    throwMech(sim, o, ux, uz, at.knockback * k * (res >= 0 ? H.blockedKnockShare : 1), step, H.knockStep);
+    // knocked down: it stays under the monster (no throw, no flight)
+    if (res === MONSTER_HIT.EVADED || !o.alive || o.protect > 0 || o.pinnedBy === m.slot) continue;
+    flingMech(sim, m, g, o, ux, uz, k * (res >= 0 ? H.blockedKnockShare : 1), step);
   }
   if (e) e.d = hits;
+}
+
+/**
+ * [C166] Mech o hit by the burst flies launchHeight x share m up (the gravity of balance.activeAbilities: stepVertical
+ * carries it, on the host and in the client's prediction alike) and knockback x share m away from the centre over its
+ * flight (stepFling: in steps, out of the obstacles, on the island). share = the falloff share x blockedKnockShare when a
+ * shield took it. Not into the air: a mech in a jetpack flight / hop (it already flies: nothing), a match without active
+ * abilities or a lift under launchMinHeight (only thrown aside, as before C166). It takes landDamage x share when it lands,
+ * unless landsSoftly (hover legs, a jetpack).
+ */
+function flingMech(sim, m, g, o, ux, uz, share, step) {
+  const H = sim.rules.defense.hunter.attacks;
+  const S = sim.rules.defense.hunter.signatures;
+  const R = sim.world.act;
+  const f = sim.monsters.fling;
+  const i = o.index;
+  if (o.actMove === ACT_MOVE.FLIGHT || o.actMove === ACT_MOVE.HOP) return;
+  const dist = g.atk.knockback * share;
+  const height = g.launchHeight * share;
+  if (!R || !(R.gravity > 0) || !(height >= S.launchMinHeight) || i >= f.by.length) {
+    if (dist > 0) throwMech(sim, o, ux, uz, dist, step, H.knockStep);
+    return;
+  }
+  if (o.actMove !== ACT_MOVE.NONE) stopActive(o);   // a charge on the ground ends: it flies now
+  const v0 = Math.sqrt(2 * R.gravity * height);
+  const air = (2 * v0) / R.gravity;
+  o.vy = v0;
+  o.alt += S.launchLift;
+  if (f.by[i] < 0) f.n++;
+  f.by[i] = m.slot;
+  f.left[i] = dist; f.ux[i] = ux; f.uz[i] = uz; f.speed[i] = dist / air;
+  f.damage[i] = landsSoftly(o, g.softLanding) ? 0 : g.landDamage * m.dmgMul * m.atkNorm * share;
+  f.t[i] = 0;
+}
+
+/**
+ * [C166] The mechs a burst threw (host, every tick while any flies; after the mechs' body step): the rest of the throw
+ * along its way (knockMech steps: out of the obstacles taller than its feet, on the island), and the landing - stepVertical
+ * stopped its fall (vy 0) - with its damage (no evasion, no shield: the fall itself). A mech destroyed, knocked down or
+ * taking off meanwhile, or not down after launchMaxSeconds, is let go without it.
+ */
+function stepFling(sim, dt) {
+  const f = sim.monsters.fling;
+  const mechs = sim.mechs;
+  const H = sim.rules.defense.hunter.attacks;
+  const S = sim.rules.defense.hunter.signatures;
+  const step = sim.world.act ? sim.world.act.stepHeight : H.knockStepHeight;
+  const n = Math.min(f.by.length, mechs.length);
+  for (let i = 0; i < n; i++) {
+    if (f.by[i] < 0) continue;
+    const o = mechs[i];
+    if (!o.alive || o.downed > 0 || o.actMove !== ACT_MOVE.NONE) { endFling(f, i); continue; }
+    f.t[i] += dt;
+    if (f.left[i] > 0) {
+      const s = Math.min(f.left[i], f.speed[i] * dt);
+      throwMech(sim, o, f.ux[i], f.uz[i], s, step, H.knockStep);
+      f.left[i] -= s;
+      if (f.left[i] <= EPS) f.left[i] = 0;
+    }
+    if (f.t[i] > S.launchMaxSeconds) { endFling(f, i); continue; }
+    if (o.vy !== 0) continue;   // still in the air (stepVertical sets vy 0 only on the support)
+    if (f.damage[i] > 0) {
+      damageMechByMonster(sim, o, f.damage[i], 0, f.by[i], o.x, o.z, o.x, feetOf(sim.world.arena, o) + H.landHitHeight, o.z,
+        -1, -1, false, false);
+    }
+    endFling(f, i);
+  }
+}
+
+function endFling(f, i) {
+  f.by[i] = -1; f.left[i] = 0; f.damage[i] = 0; f.t[i] = 0;
+  f.n--;
+}
+
+/** [C166] Fling state of the mechs (createMonsterPool): per mech index, by = the monster's pool slot (-1 = not flying) */
+function createFling(n) {
+  return { n: 0, by: new Int16Array(n).fill(-1), left: new Float64Array(n), ux: new Float64Array(n), uz: new Float64Array(n),
+    speed: new Float64Array(n), damage: new Float64Array(n), t: new Float64Array(n) };
+}
+
+function resetFling(f) {
+  f.n = 0; f.by.fill(-1); f.left.fill(0); f.damage.fill(0); f.t.fill(0);
+}
+
+/** [C166] State hash part of the flying mechs (defense.js hashDefense, only while signatures are in use) */
+export function hashFling(sim, add) {
+  const f = sim.monsters.fling;
+  add(f.n);
+  if (f.n === 0) return;
+  for (let i = 0; i < f.by.length; i++) {
+    if (f.by[i] < 0) continue;
+    add(i); add(f.by[i]); add(f.left[i]); add(f.ux[i]); add(f.uz[i]); add(f.speed[i]); add(f.damage[i]); add(f.t[i]);
+  }
 }
 
 // ---- dive
@@ -2919,6 +3283,7 @@ export function damageMonster(sim, slot, amount, owner, hx, hy, hz, flags = 0, s
       if (!(amount > 0)) return false;
     }
   }
+  amount *= monsterArmor(sim, m);   // [C180] drill fist / rivets: armour ignored or shot off (1 = as before)
   const applied = amount < m.hp ? amount : m.hp;
   m.hp -= amount;
   m.hitTick = sim.tick;
@@ -2998,7 +3363,7 @@ function killMonster(sim, m, killer, flags = 0) {
   }
   m.state = MONSTER_STATE.DYING;
   // [C132] the Monster Hunter giants die longer (their death animation); Defense as before
-  m.timer = t.hunt ? (sim.rules.defense.hunter?.dyingSeconds ?? sim.rules.defense.dyingSeconds) : sim.rules.defense.dyingSeconds;
+  m.timer = dyingSecondsOf(sim.rules.defense, t);
   m.homing = false;   // [C125]
   const d = sim.defense ?? sim.jungle.tally;   // [C125] a Steelfront jungle counts into its tally (its money: steelfrontJungle.js)
   d.alive--;

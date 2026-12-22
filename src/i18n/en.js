@@ -248,6 +248,17 @@ export default {
   'arena.hud.overheat': 'OVERHEAT',
   'arena.hud.shieldUp': 'Shield up',   // [C108]
   'arena.hud.legs': 'Legs',
+  // [C164] world directions on the heading indicator, from north clockwise
+  'arena.hud.compass.n': 'N',
+  'arena.hud.compass.ne': 'NE',
+  'arena.hud.compass.e': 'E',
+  'arena.hud.compass.se': 'SE',
+  'arena.hud.compass.s': 'S',
+  'arena.hud.compass.sw': 'SW',
+  'arena.hud.compass.w': 'W',
+  'arena.hud.compass.nw': 'NW',
+  'arena.hud.armShield': 'Shield',                // [C172]
+  'arena.hud.armShieldBroken': 'Shield broken',   // [C172]
   'arena.glass.lock': 'Lock',
   'arena.glass.legs': 'Legs',
   'arena.glass.weapons': 'Weapons · missiles',
@@ -445,6 +456,12 @@ export default {
   'arena.aux.kind.shell': 'Howitzer',
   'arena.aux.kind.ray': 'Beam',
   'arena.aux.kind.area': 'EMP',
+  // [C168] HUD names of slot weapons by RTS weapon id, short (the row is narrow); without one = arena.aux.kind.*
+  'arena.aux.weapon.flak': 'Flak',
+  'arena.aux.weapon.plasmaGunsTorso': 'Plasma',
+  'arena.aux.weapon.plasmaLegs': 'Plasma',
+  'arena.aux.weapon.laserGunsTorso': 'Laser',
+  'arena.aux.weapon.legLaser': 'Laser',
   'arena.aux.status.none': '–',
   'arena.aux.status.ready': 'ready',
   'arena.aux.status.firing': 'firing',
@@ -479,6 +496,26 @@ export default {
   'workshop.act.cloakStanding': 'hides only standing still',
   'workshop.act.breaksOnAttack': 'firing breaks it',
   'workshop.act.detection': 'Detection: reveals enemies within {radius} m, cloaked or behind walls',
+  // [C180] new RTS parts: slot names, active / passive abilities, weapon mechanics
+  'arena.aux.weapon.stomp': 'Stomp',
+  'arena.aux.weapon.droneSwarm': 'Drones',
+  'arena.aux.kind.drone': 'Drones',
+  'arena.act.kind.harpoon': 'Harpoon',
+  'arena.act.kind.blink': 'Blink',
+  'workshop.act.harpoon': '{slot}: harpoon up to {range} m, {damage} damage/s, holds {duration} s, recharge {cooldown} s',
+  'workshop.act.blink': '{slot}: instant jump up to {range} m, even through walls, recharge {cooldown} s',
+  'workshop.ability.commandAura': 'Allies within {radius} m: {rate} % faster and more accurate fire',
+  'workshop.ability.stability': 'Cannot be knocked back, more accurate fire',
+  'workshop.ability.reactor': 'Firing speeds up your weapons, up to {max} %',
+  'workshop.ability.cooling': 'Q and E abilities recover {cooldown} % sooner, shields recharge {shield} % faster',
+  'workshop.mechanic.drones': 'Each drone takes its own target ahead, the rest follow the one under the crosshair',
+  'workshop.mechanic.burst': '{n} shots in a row, the barrels take turns',
+  'workshop.mechanic.armorPierce': 'Ignores {pct} % of the armour',
+  'workshop.mechanic.armorShred': 'Hits strip the target\'s armour, up to {pct} points for {s} s',
+  'workshop.mechanic.ramp': 'Grows up to {max}x on the same target',
+  'workshop.mechanic.thrust': 'The thrust also hits the enemy behind the target ({pct} %)',
+  'workshop.mechanic.pass': 'A slow ball that flies through enemies, the next ones take {pct} %',
+  'workshop.mechanic.sweep': 'Long reach of {m} m, hits everyone in its arc',
   'workshop.aux.line': '{slot}: {kind} – damage {damage}{burst}, range {range} m, reload {cooldown} s, ammo {ammo}',
   'workshop.aux.slot.torso': 'Torso weapon ({key})',
   'workshop.aux.slot.legs': 'Legs weapon ({key})',
@@ -795,8 +832,8 @@ export default {
   'cosmetics.hint': 'Cosmetics are looks only and belong to all your pilots. Put them on in the workshop.',
   'cosmetics.filter.all': 'All',
   'cosmetics.filter.myFaction': 'Only for my faction',
-  'cosmetics.slot.head': 'Head',
-  'cosmetics.slot.headSkin': 'Head skin',   // [C63]
+  'cosmetics.slot.headSet': 'Headset',   // [C177] ears, horns, gentleman
+  'cosmetics.slot.makeup': 'Makeup',     // [C177] skull
   'cosmetics.slot.back': 'Back',
   'cosmetics.slot.shoulderL': 'Left shoulder',
   'cosmetics.slot.shoulderR': 'Right shoulder',
@@ -821,6 +858,12 @@ export default {
   'cosmetic.bunny_ears.desc': 'Two long ears for the top of the head. One got bent in battle.',
   'cosmetic.skull.name': 'Skull',   // [C63]
   'cosmetic.skull.desc': "A bone skull over the mech's head. Every faction has its own look.",
+  'cosmetic.demon_horns.name': 'Burning demon horns',   // [C175]
+  'cosmetic.demon_horns.desc': 'Two thin horns curving into a crescent above the head. Always burning, never burnt out.',
+  'cosmetic.gentleman.name': 'Old Gentleman',   // [C176]
+  'cosmetic.gentleman.desc': 'A top hat, a monocle on a gold chain and a proper curled moustache.',
+  'cosmetic.bunny_makeup.name': 'Bunny makeup',   // [C178]
+  'cosmetic.bunny_makeup.desc': 'A pink nose, whiskers and two proper buck teeth. The cutest fifty tons on the battlefield.',
   'workshop.cosmetics': 'Cosmetics',
   'workshop.cosmetic.none': 'None',
   'workshop.cosmetic.shop': 'Shop',
@@ -1010,7 +1053,6 @@ export default {
   'sf.hud.gainLast': 'LAST HIT +{n} ₵',
   'sf.hud.gainAssist': 'ASSIST +{n} ₵',   // [C148]
   'sf.hud.why.assist': 'assist',          // [C148]
-  'sf.hud.armShield': 'ARM SHIELD',       // [C147]
   'sf.hud.locked': '🔒',
   'sf.hud.lane.top': 'T',
   'sf.hud.lane.mid': 'M',
@@ -1585,6 +1627,7 @@ export default {
   'campaign.radio.z2.merc': 'Aircraft? Never done that before.',
   'campaign.radio.z2.rules': 'Everything that lands on the ramp wears it down. The bombers must not make two passes. Two tanks guard the ground, they can\'t reach the sky.',
   'campaign.radio.z2.wave1': 'Mercury fighters from the north! Three of them.',
+  'campaign.radio.z2.shield': 'There\'s a shield on your left arm. Hold that arm\'s trigger to raise it. It only covers what you\'re facing.',   // [C168]
   'campaign.radio.z2.wave2': 'Venus from the east: laser fighters and a bomber.',
   'campaign.radio.z2.bomberDown': 'Bomber going down. Next?',
   'campaign.radio.z2.wave3': 'A Venus drop on the plain to the east and heavy fighters from the north-east. Keep them off the ramp.',

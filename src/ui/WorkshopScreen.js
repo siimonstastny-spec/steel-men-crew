@@ -19,7 +19,7 @@ import { loadoutRoles, roleIcon } from '../loadout/roles.js';   // [C66] role ba
 import { levelFromXp } from '../progression/progression.js';   // [C15] pilot level for the level gate
 import { getLanguage, t } from '../i18n/i18n.js';
 import { ensureHangarData } from './HangarContext.js';
-import { compareHtml, esc, money, partName, roleBadgesHtml, roleText, savedLoadoutName, slotName, summaryHtml, tr, weaponTypeName } from './HangarFormat.js';
+import { auxWeaponName, compareHtml, esc, mechanicRows, money, partName, roleBadgesHtml, roleText, savedLoadoutName, slotName, summaryHtml, tr, weaponTypeName } from './HangarFormat.js';
 import { PREVIEW_OWN_PAINT, WorkshopPreview } from './WorkshopPreview.js';   // [C136] the active pilot's paint
 import { pilotHeadHtml } from './PilotFormat.js';   // [C14] pilot name and faction in the heading
 import { choiceDialog } from './ChoiceDialog.js';   // [C66] confirm loading over an unsaved active loadout
@@ -278,7 +278,7 @@ export class WorkshopScreen {
     action.textContent = label;
     action.disabled = disabled;
     detail.innerHTML = `<b>${esc(partName(part))}</b> <small>${esc(this.#partInfo(part))}</small>`
-      + this.#abilityRows(part).map((r) => `<div class="st-note">${esc(r)}</div>`).join('')
+      + this.#abilityRows(part, d.catalog).map((r) => `<div class="st-note">${esc(r)}</div>`).join('')
       + `${reason ? `<div class="st-note ${kind}">${esc(reason)}</div>` : ''}`;
   }
 
@@ -286,7 +286,7 @@ export class WorkshopScreen {
    * [C83] Lines about the part's passive abilities (catalog part.abilities in Crew units, hover legs, a shield-bash arm):
    * i18n workshop.ability.*; [C86] active abilities (workshop.act.*) after the slot weapon.
    */
-  #abilityRows(part) {
+  #abilityRows(part, catalog) {
     const pct = (v) => Math.round(v * WORKSHOP_UI.percentScale);
     // [C85] in the language's number format ("11,2/s" in Czech, like multText), not the JS decimal point
     const n = (v) => numText(Math.round(v * WORKSHOP_UI.abilityRound) / WORKSHOP_UI.abilityRound);
@@ -329,7 +329,7 @@ export class WorkshopScreen {
       const key = keyLabel(resolveKeybindings()[part.section === SLOT_SECTION.legs ? 'ability2' : 'ability1']?.find((c) => !!c) ?? '');
       rows.push(t('workshop.aux.line', {
         slot: key ? t(`workshop.aux.slot.${part.section}`, { key }) : t(`workshop.aux.slotNoKey.${part.section}`),
-        kind: t(`arena.aux.kind.${aw.behavior}`),
+        kind: auxWeaponName(aw),   // [C180] its own name (stomp, drones), else the kind
         damage: n(aw.damage),
         burst: aw.burst > 1 ? t('workshop.aux.burst', { n: aw.burst }) : '',
         range: n(aw.range),
@@ -368,6 +368,8 @@ export class WorkshopScreen {
         rows.push(notes.join(WORKSHOP_AUX_JOIN));
       }
     }
+    // [C180] mechanics of the new parts (passive bonuses, harpoon, blink, special arms)
+    rows.push(...mechanicRows(part, part.weapon ? catalog.weapons[part.weapon.id] : null, slotPart ? slotOf() : ''));
     return rows;
   }
 

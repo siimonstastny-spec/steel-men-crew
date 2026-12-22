@@ -5,8 +5,8 @@
 // weapon without an entry, a model not loaded yet, the 'simple' tier (effect density minimal, Graphics.weaponFxTier).
 //
 // Which weapon? Projectiles carry the weapon object in p.fx (ArenaSim.fireProjectile / auxWeapons.js spawnShot, visual
-// only; p.fxId === p.id); a network client's mirrored pool has no p.fx - then the owner mech's arm / slot weapon of the
-// projectile's kind (no protocol change). Hit events carry no weapon: the nearest tracked projectile that was flying
+// only; p.fxId === p.id; [C168] on a network client found by src/net/shotOrigin.js); without it (arm missiles) the owner
+// mech's arm / slot weapon of the projectile's kind (no protocol change). Hit events carry no weapon: the nearest tracked projectile that was flying
 // towards the point (tracked every frame), else the shooter's last shot (ring of recent FIRE / AUX_FIRE).
 // User decisions 2026-12-12 (Crew): EMP impact only after the wave reached its radius; flamethrower = only the GLB cone
 // (the flame projectiles are not drawn); muzzle flash at once on FIRE / AUX_FIRE.
@@ -189,14 +189,15 @@ export class WeaponFx {
   /**
    * A held laser beam of arm `ai` of mech `mi` this frame (sim arm.beam*, own from the barrel); hit = it touches a body.
    * Draws the beam (Proj_Laser / Proj_Arc; a flame cone for scale_mode length), the held flash and the held impact.
+   * [C181] wide, white = ProjectileFx.beamNow (a melter's ramp)
    */
-  armBeam(mi, ai, own, sx, sy, sz, ex, ey, ez, hit) {
+  armBeam(mi, ai, own, sx, sy, sz, ex, ey, ez, hit, wide = 1, white = 0) {
     if (!this.on || ai >= this.armSlots) return false;
     const w = this.sim.mechs[mi]?.arms[ai]?.weapon;
     const v = this.map.forWeapon(w);
     if (!v || !v.projectile) return false;
     const half = WEAPON_FX.flameHalfDeg * DEG;
-    if (!this.proj.beamNow(v.projectile, v, sx, sy, sz, ex, ey, ez, half)) return false;
+    if (!this.proj.beamNow(v.projectile, v, sx, sy, sz, ex, ey, ez, half, wide, white)) return false;
     const k = mi * this.armSlots + ai;
     this.beamSeen[k] = this.frame;
     _a.set(sx, sy, sz);

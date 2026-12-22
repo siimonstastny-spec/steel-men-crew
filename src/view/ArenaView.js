@@ -28,7 +28,7 @@ import { approach, clamp, clampAngleAround, lerp, lerpAngle, angleDiff, yawOf, D
 import { eyePosition, twistLimit, lieOf } from '../sim/mech.js';   // [C109] twistLimit / lieOf: knocked down
 import { torsoToWorld, aimSway, aimPoint, createAim } from '../sim/aim.js';   // [C113] aimSway: a roar's sway of the view; [C149] aimPoint: own sniper trace on a client
 import { EV, EV_FLAG, SURFACE } from '../sim/events.js';   // [C68] SURFACE: barrier flashes
-import { AUX_KIND } from '../sim/auxWeapons.js';   // [C85] slot weapon events
+import { AUX_KIND, AUX_SLOT } from '../sim/auxWeapons.js';   // [C85] slot weapon events
 import { isShotRay } from '../sim/shotRay.js';   // [C149] sniper shot: its trace on FIRE
 import { TEAM } from '../sim/world.js';
 import { castSegment, createHit } from '../sim/raycast.js';
@@ -52,6 +52,7 @@ import { groundAt } from '../sim/barriers.js';   // [C68] wreck sparks on the bu
 import { ArmsView } from './cockpit/ArmsView.js';
 import { AnimArms } from './cockpit/AnimArms.js';   // [C58] own arms on the RTS clips (ArmsView = grey fallback meanwhile)
 import { getAnimLibrary } from '../anim/v2/RigLibrary.js';   // [C121] RTS MechRig kit
+import { partNodeDataSettled } from './PartNodes.js';   // [C181] data/partNodes.json
 import { cockpitScreens } from './cockpit/screens.js';
 import { missileReadout } from './cockpit/hudValues.js';   // [C32] mask console's missile lights
 // [C10] own config area; to be re-exported through src/config.js by the coordinator (docs/notes/c10-cockpit.md)
@@ -171,6 +172,7 @@ export class ArenaView {
     this.mechs.setCamera(this.camera);   // [C57] off-screen mechs refresh their pose less often
     // [C121] other mechs' tracers start at their animated barrel (MechsView.muzzleWorld), meeting the sim path as own shots
     this.effects.setMuzzleSource(this.mechs, COCKPIT_ARMS.tracerConvergeM);
+    this.effects.partFx.setSource(this.mechs, () => this.arms, models?.library ?? null);   // [C181] harpoon, whip crack, drones
     // [C144] shield bubbles / area shield domes of every mech; the own bubble round the cockpit camera
     this.shields = new ShieldFieldView(this.scene, sim, { effects: this.effects });
     // [C25] Defense (sim.world.defense): monsters, portals and the building (its grey obstacle box is hidden)
@@ -609,6 +611,7 @@ export class ArenaView {
     if (props?.length) data.arena.backdrop = [...(data.arena.backdrop ?? []), ...props.map((p) => ({ ...p, detail: 1, scripted: true }))];   // [C99] scripted: no culture check
     try {
       this.mapWorld = this.#createMapWorld(models, data, obstacles);
+      this.monsters?.setMapGround(data.arena);   // [C166] the burrower's clods in the ground's colour
       this.#createWater(data.arena);   // [C106] water round an island
       this.applyVariantLook();   // [C92] the map's look came in over the variant's
       this.bunkerView?.attachGround(this.mapWorld.ground?.materials() ?? []);   // [C68] the terrain opens over the sunken floor
@@ -921,6 +924,7 @@ export class ArenaView {
     switch (e.type) {
       case EV.FIRE: {
         if (e.b !== me) {   // other mech's muzzle: [C88] GLB flash at once (user 2026-12-12), fewer sparks beside it
+          this.mechs.onBarrel(e.b, e.a, e.c);   // [C181] c = the muzzle of a double-barrelled arm
           // [C121] at the animated barrel of the drawn mech (view only; the sim's muzzle stays in the event)
           const at = this.mechs.muzzleWorld(e.b, e.a, _fxPos) ? _fxPos : null;
           const mx = at ? at.x : e.x, my = at ? at.y : e.y, mz = at ? at.z : e.z;
@@ -930,7 +934,7 @@ export class ArenaView {
         const arm = this.sim.player.arms[e.a];
         if (arm) {
           this.console.onFire(arm.mount.index);   // the trigger on that mount's side (empty mounts have no arm)
-          this.arms.onFire(arm.mount.index);      // recoil / punch / flash of that arm
+          this.arms.onFire(arm.mount.index, e.c);   // recoil / punch / flash of that arm ([C181] c = its muzzle)
           // [C88] own shot recorded now; its GLB flash at the cockpit arm's barrel after the arms' pose of the frame
           // (updateArms, QA: not in the air before the arm is up), where it replaces the arm's box flash
           const mi = arm.mount.index;
@@ -952,6 +956,7 @@ export class ArenaView {
       // [C88] GLB: flash (bit 1) and the ray's beam + end impact (bit 2) of WeaponFx.auxFire; the EMP's wave + impact
       // after it (WeaponFx.emp) replace the ring
       case EV.AUX_FIRE: {
+        if (e.a === AUX_SLOT.TORSO) this.mechs.onSlotShot(e.b);   // [C181] a drone leaves its cell (nothing on other torsos)
         const g = wfx.auxFire(e, e.b === me);
         if (!(e.f & EV_FLAG.SHOWN)) this.effects.burstWith(e.x, e.y, e.z, fx.sparksPerEnemyShot, (g & 1) !== 0);
         if (e.d === AUX_KIND.RAY && !(e.f & EV_FLAG.PREDICTED)) {
@@ -980,6 +985,17 @@ export class ArenaView {
           this.landTimer = A.landShakeSeconds;
         }
         if (e.c > 0 && !hiddenFrom(this.sim.mechs[e.a] ?? NO_MECH, this.sim.player.team)) this.effects.burst(e.x, e.y, e.z, fx.sparksPerImpact);
+        break;
+      // [C181] stomp: the bearer's foot and ram (PartNodes), then dust and wave (PartFx); the own cockpit jolts. Jump: a
+      // flash where it left and where it came out (not of a hidden enemy)
+      case EV.STOMP:
+        this.mechs.onStomp(e.a);
+        this.effects.partFx.stomp(e.x, e.y, e.z, e.c);
+        if (e.a === me) this.shakeTimer = this.cfg.view.shakeSeconds;
+        break;
+      case EV.BLINK:
+        this.mechs.onBlink(e.a);
+        if (!hiddenFrom(this.sim.mechs[e.a] ?? NO_MECH, this.sim.player.team)) this.effects.partFx.blink(e.x, e.y, e.z, e.u, e.c, e.v);
         break;
       case EV.CHARGE_HIT:
         this.effects.burst(e.x, e.y, e.z, fx.sparksPerHit);
@@ -1761,7 +1777,7 @@ export class ArenaView {
   #ensureAnimArms() {
     if (this.animArmsDone || !this.modelLibrary) return;
     const animLib = getAnimLibrary();
-    if (!animLib) return;
+    if (!animLib || !partNodeDataSettled()) return;   // [C181] + the table of the moving nodes (AnimArms reads it once)
     const type = this.#ownType();
     if (!type) return;
     this.animArmsDone = true;

@@ -111,8 +111,6 @@ export const STEELFRONT_HUD = {
   pipOff: 'rgba(255,255,255,0.15)',     // lane pip of a destroyed structure
   // [C147] the money figure on a dark plate: readable over the Mercury cockpit's yellow frame and every team colour
   cash: { color: '#ffd75e', background: 'rgba(8,10,14,0.78)' },
-  // [C147] own arm shield bars under the money (stored HP / the mount's pool; colour = SHIELD_FX layer of the arm shield)
-  armShield: { barWidthPx: 70, barHeightPx: 5, color: '#a8d8ff', labelColor: '#cfe6ff', steps: 200 },
   waveFlashSeconds: 1.5,                // [C124] s the wave line is highlighted after a wave started (EV.SF_WAVE)
   noticeMax: 3,                         // [C127] notice lines shown at once (the oldest is reused)
   bossSeeHeight: 4,                     // [C127] m over the den floor the own team must see to know the respawn time

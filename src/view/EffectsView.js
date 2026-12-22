@@ -21,6 +21,9 @@ import { lerp } from '../sim/math.js';
 import { WEAPON_KIND } from '../sim/world.js';
 import { DEFENSE_FX, AUX_FX, WEAPON_FX } from '../config.js';
 import { WeaponFx } from './fx/WeaponFx.js';
+import { PartFx } from './fx/PartFx.js';   // [C181]
+import { SMOKE_VERT, SMOKE_FRAG } from './fx/smokeShader.js';
+import { isSlotShot } from './slotShot.js';   // [C168] torso / legs shots: not from an arm's barrel
 import { STEELFRONT_VIEW } from '../config/steelfront.js';
 import { groundAt } from '../sim/barriers.js';   // [C123 round 2] a spent shot lands on the bunker floor too
 
@@ -35,43 +38,8 @@ import { groundAt } from '../sim/barriers.js';   // [C123 round 2] a spent shot 
 
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
-// [C25] smoke puff: a quad built in view space around the instance position (always faces the camera), size = the
-// instance scale; instanceColor r = opacity share (fade in / out), g = the puff's own pattern seed (0..1)
-const SMOKE_VERT = /* glsl */ `
-varying vec2 vUv;
-varying float vFade;
-varying float vSeed;
-void main() {
-  vUv = uv;
-  vFade = instanceColor.r;
-  vSeed = instanceColor.g * 6.2831853;
-  vec4 mv = modelViewMatrix * vec4(instanceMatrix[3].xyz, 1.0);
-  float s = length(instanceMatrix[0].xyz);
-  float c = cos(vSeed), n = sin(vSeed);
-  vec2 p = position.xy * s;
-  mv.xy += vec2(p.x * c - p.y * n, p.x * n + p.y * c);
-  gl_Position = projectionMatrix * mv;
-}`;
-const SMOKE_FRAG = /* glsl */ `
-uniform vec3 uColor;
-uniform float uOpacity;
-uniform float uSoft;
-uniform float uLumps;
-varying vec2 vUv;
-varying float vFade;
-varying float vSeed;
-void main() {
-  vec2 d = vUv - 0.5;
-  float r = length(d) * 2.0;
-  float a = 1.0 - smoothstep(uSoft, 1.0, r);
-  a *= a;
-  float lump = sin(d.x * 9.0 + vSeed) * sin(d.y * 8.0 - vSeed * 1.7) * 0.5 + 0.5;
-  a *= 1.0 - uLumps * lump;
-  a *= uOpacity * vFade;
-  if (a < 0.004) discard;
-  gl_FragColor = vec4(uColor, a);
-  #include <colorspace_fragment>
-}`;
+// [C181] Effects of the moving mech parts (plasma ball, drones, harpoon, stomp, jump, whip: src/view/fx/PartFx.js, `partFx`):
+// projectiles with a style of their own (p.style) are drawn there; the smoke puff shader moved to fx/smokeShader.js.
 
 // [C132] fluid pool: a flat disc (CircleGeometry on the XZ plane, radius 1) scaled per instance; instanceColor = colour,
 // aPool = (opacity share, pattern seed 0..1): soft, lumpy edge, darker rim, unlit
@@ -194,6 +162,7 @@ export class EffectsView {
 
     // [C88] GLB weapon effects (loads the models only when the effect density draws them)
     this.weaponFx = new WeaponFx(scene, sim);
+    this.partFx = new PartFx(scene, sim, this);   // [C181]
 
     // own shots from the arm's barrel (block C10): mount of each side by the sign of its sim muzzle x
     this.ownOffsets = null;
@@ -222,7 +191,7 @@ export class EffectsView {
    */
   otherMuzzleOffset(p, x, y, z, f) {
     const mech = this.sim.mechs[p.owner];
-    if (!mech || !mech.alive) return false;
+    if (!mech || !mech.alive || isSlotShot(p, mech)) return false;   // [C168] a slot shot leaves the torso / legs
     const yaw = mech.legYaw + mech.twist;
     const lateral = (p.sx - mech.x) * Math.cos(yaw) - (p.sz - mech.z) * Math.sin(yaw);   // + = right of the torso
     const arms = mech.arms;   // sim arms (mounts with a weapon; index = MechsView's arm index)
@@ -773,6 +742,7 @@ export class EffectsView {
 
   clear() {
     this.weaponFx.clear();   // [C88]
+    this.partFx.clear();     // [C181]
     this.sparkCount = 0;
     this.sparks.count = 0;
     this.playerTracers.count = 0;
@@ -799,7 +769,9 @@ export class EffectsView {
 
   update(dt, alpha) {
     this.weaponFx.begin(dt);   // [C88]
+    this.partFx.begin(dt);     // [C181]
     this.updateTracers(alpha);
+    this.partFx.end();         // before the sparks: its bursts are in this frame
     this.updateBeams(dt);
     this.updateSparks(dt);
     this.updateAux(dt);   // [C85 fix]
@@ -833,15 +805,19 @@ export class EffectsView {
         _d.set(a.beamX - bsx, a.beamY - bsy, a.beamZ - bsz);
         const len = _d.length();
         if (len <= 0) continue;
+        // [C181] a beam that heats up on its target (mech.beamRamp per mount, 0..1): wider and whiter
+        const ramp = m.beamRamp?.[a.mount.index] ?? 0;
+        const wide = ramp > 0 ? this.partFx.beamWidth(ramp) : 1;
         // [C88] GLB beam (+ held flash / impact): the sparks stay, the box not
-        if (this.weaponFx.armBeam(i, k, i === me, bsx, bsy, bsz, a.beamX, a.beamY, a.beamZ, a.beamHit >= 0)) {
+        if (this.weaponFx.armBeam(i, k, i === me, bsx, bsy, bsz, a.beamX, a.beamY, a.beamZ, a.beamHit >= 0, wide,
+          ramp > 0 ? this.partFx.beamWhite(ramp) : 0)) {
           if (sparks > 0 && a.beamHit >= 0) { this.burst(a.beamX, a.beamY, a.beamZ, sparks); sparked = true; }
           continue;
         }
         _d.multiplyScalar(1 / len);
         _p.set((bsx + a.beamX) * 0.5, (bsy + a.beamY) * 0.5, (bsz + a.beamZ) * 0.5);
         _q.setFromUnitVectors(Z_AXIS, _d);
-        _s.set(c.laserWidth, c.laserWidth, len);
+        _s.set(c.laserWidth * wide, c.laserWidth * wide, len);
         _m.compose(_p, _q, _s);
         if (m.team === myTeam) this.playerBeams.setMatrixAt(np++, _m);
         else this.enemyBeams.setMatrixAt(ne++, _m);
@@ -891,8 +867,9 @@ export class EffectsView {
       let x = lerp(p.px, p.x, alpha), y = lerp(p.py, p.y, alpha), z = lerp(p.pz, p.z, alpha);
       if (off && p.owner === meIndex) {
         // own shot: from the arm's barrel, meeting the true path after convergeM of flight
+        // [C168] not a torso / legs slot shot: it has no arm, its sim muzzle is where it starts
         const f = 1 - Math.hypot(x - p.sx, z - p.sz) / this.convergeM;
-        if (f > 0) {
+        if (f > 0 && !isSlotShot(p, this.sim.player)) {
           const lateral = (p.sx - this.ownX) * this.ownCos - (p.sz - this.ownZ) * this.ownSin;   // + = right of the torso
           const o = (lateral < 0 ? this.leftMount : this.rightMount) * 3;
           x += off[o] * f; y += off[o + 1] * f; z += off[o + 2] * f;
@@ -901,6 +878,10 @@ export class EffectsView {
         // [C121] another mech's shot: from its animated barrel (view only; the sim path is unchanged)
         const f = 1 - Math.hypot(x - p.sx, z - p.sz) / this.otherConvergeM;
         if (f > 0 && this.otherMuzzleOffset(p, x, y, z, f)) { x += _mz.x; y += _mz.y; z += _mz.z; }
+      }
+      if (p.style > 0 && this.partFx.projectile(p, x, y, z, _d.x, _d.y, _d.z)) {   // [C181] plasma ball, drone
+        this.weaponFx.track(p);   // its hits still find their weapon's GLB impact
+        continue;
       }
       if (this.weaponFx.projectile(p, x, y, z, _d.x, _d.y, _d.z, speed)) continue;   // [C88] GLB model (or flame: hidden)
       _p.set(x - _d.x * len * 0.5, y - _d.y * len * 0.5, z - _d.z * len * 0.5);
@@ -960,6 +941,7 @@ export class EffectsView {
   }
 
   dispose() {
+    this.partFx.dispose();     // [C181]
     this.weaponFx.dispose();   // [C88] (the shared model library stays for the next arena)
     this.scene.remove(this.playerTracers, this.enemyTracers, this.sparks, this.playerMissiles, this.enemyMissiles,
       this.playerBeams, this.enemyBeams);

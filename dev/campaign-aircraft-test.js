@@ -9,7 +9,7 @@ import { damageMech } from '../src/sim/damage.js';
 import { resolveMatch } from '../src/sim/match.js';
 import { castSegment, createHit } from '../src/sim/raycast.js';
 import { planCampaign, OBJ } from '../src/sim/campaignPlan.js';
-import { OBJ_STATE, NOTICE, objectiveProgress } from '../src/sim/campaign.js';
+import { OBJ_STATE, NOTICE, objectiveProgress, groupDestroyed } from '../src/sim/campaign.js';
 import { damageVehicle, SURFACE_VEHICLE } from '../src/sim/vehicles.js';
 import { AIR_PHASE, AIR_BEHAVIOR, aircraftRules, aircraftBody, proximityBurst, raidersAlive } from '../src/sim/aircraft.js';
 import { TEAM } from '../src/sim/world.js';
@@ -17,6 +17,7 @@ import { EV } from '../src/sim/events.js';
 import { createBrain } from '../src/ai/MechBrain.js';
 import { ARENA_RULES } from '../src/config.js';
 import { CAMPAIGN_MISSION } from '../src/config/campaign.js';
+import { CAMPAIGN_RADIO } from '../src/config/campaignUi.js';
 import * as THREE from 'three';   // [C102] the view check (importmap in the .html)
 import { AircraftView } from '../src/view/AircraftView.js';
 import { checkUnitGlbs, checkViewModels, OLD_FILE_PROBE } from '../src/view/unitGlbCheck.js';
@@ -35,6 +36,14 @@ const NEW_SIM_FILES = ['sim/aircraft.js'];
 const DETERMINISM_TICKS = 1500;
 const HASH_EVERY = 250;
 const ROBOT_FLAK_RANGE = 110;   // m: the robotic player "shoots down" an enemy aircraft this near the ramp centre
+// [C168] the waves of Z2 (z2.json): groups, the latest start (s, the fixed times before C168), the pause after the last one
+const Z2_WAVES = [['jets1'], ['lasers', 'venusBomber'], ['venusMechs', 'heavies'], ['bombers', 'escort']];
+const Z2_LATEST = [25, 115, 205, 300];
+const Z2_BREATHER = 10;
+const Z2_MECHS_WAIT = 95;           // s after wave 3 the last wave comes even while a Venus mech stands
+const Z2_ROBOT_SECONDS = [55, 100]; // how long the robotic player (hits at once) may take
+const Z2_RADIO_WAIT = 2;            // s a wave's radio line may wait for the lines before it
+const PACE_TOLERANCE = 0.1;         // s
 
 const out = document.getElementById('out');
 const lines = [];
@@ -104,6 +113,93 @@ const raidScript = (type = 'jetFighter', o = {}) => ({
   ],
   triggers: [],
 });
+
+// [C165] flight measurements
+const FLIGHT_SECONDS = 150;        // a raid must be over by then
+const LOITER_SECONDS = 90;         // orbit / patrol: they never leave, so they are watched this long
+const FLIGHT_MISSIONS = ['z2', 'r5', 'v4', 'v5', 'w2'];   // every mission with aircraft
+const FLIGHT_POINTS = [165, 130, 200].map((x) => ({ x, z: -300, yawDeg: 180 }));   // 35 m apart: wider than any type
+const EDGE_POINTS = [0, -35, 35].map((z) => ({ x: -300, z, yawDeg: -90 }));
+const EDGE_ZONE = { x: 215, z: 0, r: 20 };   // 23 m from the wall of forefield (half 238)
+const PATROL_ROUTE = [[150, 100], [150, -150], [-100, -150], [-100, 50]].map(([x, z]) => ({ x, z }));
+const PATROL_TURN = 102 * Math.PI / 180;   // the sharpest corner of it
+const PATROL_REACH = 15;           // m: a unit (without its place in the group) comes round a corner within this + the arc's cut
+const LIMIT_EPS = 1e-6;
+// fighters' fire on an undefended zone: mission, group, units, fewest / most shots of one raid. The user wanted the fire of
+// before C165 back in Z2 (rules.runArcDeg), V4 and W2 must not get more than they had
+const FIRE_CASES = [['z2', 'jets1', 3, 12, 16], ['z2', 'jets1', 4, 16, 22], ['z2', 'lasers', 2, 14, 18], ['z2', 'heavies', 2, 44, 48],
+  ['z2', 'escort', 2, 12, 14], ['v4', 'jets', 2, 6, 8], ['w2', 'jets', 2, 6, 8]];
+const FIRE_PLAYER = { x: -180, z: 180, yawDeg: 0 };   // far from every zone of them: the fighters strafe the zone
+const turnRadiusOf = (v, A) => v.def.speed / (v.def.turnRate * A.turnShare);   // = aircraft.js turnRadius
+const angleStep = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
+
+/** Only the aircraft group `g` (of mission script `raw`) in the air from the start, raiding a zone that cannot fall */
+const flightScript = (raw, g) => ({
+  version: 1, id: 'ta', arena: raw.arena, player: raw.player, zones: raw.zones, routes: raw.routes ?? {},
+  groups: [{ ...g, spawn: 'start', effect: undefined, if: undefined, ifFlag: undefined }],
+  objectives: [{ id: 'raid', type: 'raid', zone: g.target ?? Object.keys(raw.zones)[0], groups: [g.id], hp: 1e7, text: 'campaign.goal.z2.ramp', start: true }],
+  triggers: [],
+});
+
+/**
+ * Flies group gid until all of it is gone (at most `seconds`) and measures the smoothness: largest change per tick of the
+ * bank and pitch (shares of the full one) and of the turn rate (deg/s), the smallest distance between two of the group, the
+ * smallest height over an obstacle top, passes, seconds until the last one is out, the farthest |x| / |z|
+ */
+function measureFlight(sim, gid, seconds) {
+  const list = unitsOf(sim, gid), DEG = 180 / Math.PI, arena = sim.world.arena;
+  const m = { units: list, bank: 0, pitch: 0, turn: 0, lean: 0, dist: 1e9, clear: 1e9, passes: list.map(() => 0), end: -1, far: 0, orbit: 0, corner: [] };
+  sim.player.invulnerable = true;   // a target that never falls
+  sim.step(idle);   // the first tick plans the path and puts the aircraft on its heading (prevYaw too: nothing to see)
+  const last = list.map((v) => ({ bank: v.bank, pitch: v.pitch, yaw: v.yaw, rate: 0, phase: v.phase }));
+  for (let n = 2; n <= seconds * sim.hz; n++) {
+    sim.step(idle);
+    for (let i = 0; i < list.length; i++) {
+      const v = list[i], p = last[i];
+      if (!v.alive) continue;
+      const rate = angleStep(p.yaw, v.yaw) * sim.hz * DEG;
+      m.bank = Math.max(m.bank, Math.abs(v.bank - p.bank));
+      m.pitch = Math.max(m.pitch, Math.abs(v.pitch - p.pitch));
+      m.turn = Math.max(m.turn, Math.abs(rate - p.rate));
+      m.lean = Math.max(m.lean, Math.abs(v.bank - rate / (v.def.turnRate * DEG)));
+      m.far = Math.max(m.far, Math.abs(v.x), Math.abs(v.z));
+      if (v.phase === AIR_PHASE.EGRESS && p.phase !== AIR_PHASE.EGRESS) m.passes[i]++;
+      p.bank = v.bank; p.pitch = v.pitch; p.yaw = v.yaw; p.rate = rate; p.phase = v.phase;
+      for (let k = i + 1; k < list.length; k++) {
+        const o = list[k];
+        if (o.alive) m.dist = Math.min(m.dist, Math.hypot(v.x - o.x, v.y - o.y, v.z - o.z));
+      }
+      for (const o of arena.obstacles) {
+        if (v.x >= o.minX && v.x <= o.maxX && v.z >= o.minZ && v.z <= o.maxZ) m.clear = Math.min(m.clear, v.y + v.def.bellyY - o.maxY);
+      }
+      if (v.zone >= 0 && n > seconds * sim.hz / 2) {   // loiter: how far from its zone once it has settled
+        const z = sim.campaign.plan.zones[v.zone];
+        m.orbit = Math.max(m.orbit, Math.hypot(v.x - z.x, v.z - z.z));
+      }
+      PATROL_ROUTE.forEach((c, k) => { m.corner[k] = Math.min(m.corner[k] ?? 1e9, Math.hypot(v.x - v.offX - c.x, v.z - v.offZ - c.z)); });
+    }
+    if (list.every((v) => !v.alive)) { m.end = n / sim.hz; break; }
+    if (sim.result !== RESULT.NONE) break;
+  }
+  return m;
+}
+
+/** The checks every measured flight must pass; the limits follow from balance.aircraft.rules */
+function checkFlight(label, sim, A, m, { passes = 0, clamp = true } = {}) {
+  const def = m.units[0].def, dt = sim.dt;
+  const maxBank = A.rollRate * dt, maxPitch = A.climbAccel * dt / A.climbRate, maxTurn = maxBank * def.turnRate * 180 / Math.PI;
+  const lim = sim.world.arena.half + A.edgeMargin;
+  check(m.bank <= maxBank + LIMIT_EPS && m.pitch <= maxPitch + LIMIT_EPS && m.turn <= maxTurn + LIMIT_EPS, `${label}: bank, pitch and turn never jump`,
+    `per tick bank ${m.bank.toFixed(3)} (max ${maxBank.toFixed(3)}), pitch ${m.pitch.toFixed(3)} (${maxPitch.toFixed(3)}), turn ${m.turn.toFixed(2)} deg/s (${maxTurn.toFixed(2)})`);
+  check(m.lean <= A.rollRate * A.turnLag + maxBank, `${label}: the bank fits the real turn`, `apart at most ${m.lean.toFixed(2)} of full`);
+  if (m.units.length > 1 && clamp) check(m.dist >= 2 * def.radius, `${label}: nobody flies through another`, `closest ${m.dist.toFixed(1)} m, size ${(2 * def.radius).toFixed(1)} m`);
+  check(m.clear > 0, `${label}: over every obstacle`, m.clear < 1e9 ? `lowest ${m.clear.toFixed(1)} m over a roof` : 'none under its way');
+  if (clamp) check(m.far < lim - LIMIT_EPS, `${label}: never at the limit of the map`, `${m.far.toFixed(0)} of ${lim.toFixed(0)} m`);
+  if (passes > 0) {
+    check(m.passes.every((n) => n === passes), `${label}: ${passes} passes each`, m.passes.join(', '));
+    check(m.end > 0 && m.units.every((v) => v.left), `${label}: all of them left`, m.end > 0 ? `raid ${m.end.toFixed(1)} s` : `still there after ${FLIGHT_SECONDS} s`);
+  }
+}
 
 /** Expected balance.aircraft.types.<id> from the RTS stats (the conversion documented in balance.aircraft._comment) */
 function expectedType(R, s, rtsId) {
@@ -246,6 +342,72 @@ async function main() {
     check(objState(sim, 'down') !== OBJ_STATE.DONE, 'a jet that flew off is not shot down');
   }
 
+  section('Smooth flight (C165): three of every type, 2 passes');
+  for (const id of Object.keys(AC.types)) {
+    const script = raidScript(id, { count: 3, passes: 2, hp: 1e7 });
+    script.groups[0].points = FLIGHT_POINTS;
+    const sim = campaignSim(script);
+    checkFlight(id, sim, A, measureFlight(sim, 'air', FLIGHT_SECONDS), { passes: 2 });
+  }
+
+  section('Smooth flight (C165): orbit, patrol, a target at the edge of the map');
+  {
+    const orbit = campaignSim(raidScript('jetFighterHeavy', { count: 2, behavior: 'orbit' }));
+    const mo = measureFlight(orbit, 'air', LOITER_SECONDS);
+    checkFlight('orbit', orbit, A, mo);
+    const reach = A.orbitRadius + Math.max(...mo.units.map((v) => Math.hypot(v.offX, v.offZ)));
+    check(mo.orbit <= reach * 1.5, 'orbit: stays round its zone', `at most ${mo.orbit.toFixed(0)} m from it (circle + place in the group ${reach.toFixed(0)} m)`);
+
+    const script = raidScript('jetFighter', { count: 3, behavior: 'patrol' });
+    script.routes = { loop: PATROL_ROUTE };
+    Object.assign(script.groups[0], { route: 'loop', target: undefined, points: [0, 20, 40].map((x) => ({ x, z: 200, yawDeg: 0 })) });
+    const patrol = campaignSim(script);
+    const mp = measureFlight(patrol, 'air', LOITER_SECONDS);
+    checkFlight('patrol', patrol, A, mp);
+    const cut = turnRadiusOf(mp.units[0], A) * (1 / Math.cos(PATROL_TURN / 2) - 1);   // how far the arc passes inside the corner
+    check(mp.corner.every((d) => d <= cut + PATROL_REACH), 'patrol: it comes round every point of its route', mp.corner.map((d) => `${d.toFixed(0)} m`).join(', '));
+
+    // a zone this near the wall leaves no room for the wide arc: the limit may be touched, but nobody jumps or gets stuck
+    const edge = raidScript('jetFighter', { count: 3, passes: 3, hp: 1e7 });
+    edge.zones.ramp = EDGE_ZONE;
+    edge.groups[0].points = EDGE_POINTS;
+    const es = campaignSim(edge);
+    const me = measureFlight(es, 'air', FLIGHT_SECONDS);
+    checkFlight('edge', es, A, me, { passes: 3, clamp: false });
+    info(`edge: closest in the group ${me.dist.toFixed(1)} m, farthest ${me.far.toFixed(0)} of ${es.world.arena.half + A.edgeMargin} m`);
+  }
+
+  section('Smooth flight (C165): the aircraft groups of the missions, one by one, nobody shooting at them');
+  for (const id of FLIGHT_MISSIONS) {
+    const raw = await json(`data/campaign/missions/${id}.json`);
+    data[raw.arena] ??= await json(`data/arenas/${raw.arena}.json`);
+    for (const g of raw.groups.filter((x) => x.kind === 'aircraft')) {
+      const sim = campaignSim(flightScript(raw, g));
+      const loiter = (g.behavior ?? 'raid') !== 'raid';
+      const m = measureFlight(sim, g.id, loiter ? LOITER_SECONDS : FLIGHT_SECONDS);
+      checkFlight(`${id} ${g.id} (${g.aircraft} x${g.count})`, sim, A, m, { passes: loiter ? 0 : g.passes ?? A.defaultPasses });
+    }
+  }
+
+  section('Fighters\' fire on the zone of a raid (C165): shots and damage');
+  for (const [id, gid, count, least, most] of FIRE_CASES) {
+    const raw = await json(`data/campaign/missions/${id}.json`);
+    data[raw.arena] ??= await json(`data/arenas/${raw.arena}.json`);
+    const g = raw.groups.find((x) => x.id === gid);
+    const sim = campaignSim({ ...flightScript(raw, { ...g, count }), player: FIRE_PLAYER });
+    sim.player.invulnerable = true;
+    let shots = 0, fired = 0, hp0 = 0;
+    for (let n = 0; n < FLIGHT_SECONDS * sim.hz && sim.result === RESULT.NONE; n++) {
+      sim.step(idle);
+      if (n === 0) hp0 = sim.campaign.objHp[0];
+      for (const e of eventsOf(sim, EV.VEHICLE_FIRE)) { shots++; fired += sim.vehicles.list[e.a].def.weapons[e.b].damage * A.integrityFactor; }
+    }
+    const lost = hp0 - sim.campaign.objHp[0];
+    const label = `${id} ${gid} x${count}`;
+    check(shots >= least && shots <= most, `${label}: ${least}-${most} shots`, `${shots}`);
+    check(fired > 0 && lost >= fired * 0.9, `${label}: the shots land in the zone`, `${lost.toFixed(0)} of ${fired.toFixed(0)} damage`);
+  }
+
   section('Hit in the air (raycast), flak proximity fuse');
   {
     const sim = campaignSim(raidScript('jetFighter'));
@@ -344,6 +506,15 @@ async function main() {
     check(sim.vehicles?.list.filter((v) => v.air).length === groups.length, 'the simulation has every aircraft', `${sim.vehicles?.list.length}`);
     stepFor(sim, 1);
     const av = new AircraftView(new THREE.Scene(), sim, { effects: null });
+    {   // [C165] a left turn (v.bank > 0) lowers the left wing: the aircraft's right side points up
+      const it = av.items[0], right = new THREE.Vector3();
+      it.v.bank = it.v.prevBank = 0.5;
+      av.update(sim.dt, 1, true);
+      it.root.updateMatrixWorld(true);
+      right.setFromMatrixColumn(it.root.matrixWorld, 0);
+      check(right.y > 0, 'AircraftView banks into the turn', `right wing ${right.y > 0 ? 'up' : 'down'} in a left turn`);
+      it.v.bank = it.v.prevBank = 0;
+    }
     await checkViewModels({ view: av, label: 'AircraftView', check, camera: new THREE.PerspectiveCamera() });
   }
 
@@ -409,10 +580,75 @@ async function main() {
     const t = sim.campaign.time;
     const i = objIndex(sim, 'ramp');
     check(sim.result === RESULT.WIN, 'z2 won by the robotic player', `${sim.result === RESULT.WIN ? 'won' : `reason "${sim.campaign.reason}"`} after ${t.toFixed(0)} s, integrity ${(sim.campaign.objHp[i] / 30).toFixed(0)} %`);
-    check(t >= 300 && t <= 480, 'z2 takes 5-8 min', `${t.toFixed(0)} s`);
+    // [C168] the waves follow each other now: 25 s + 3 pauses of 10 s + 4 x 1-5 s until a raider is in reach (before: 306 s,
+    // the fixed start of wave 4). A player needs longer, see "Z2 pauses between the waves"
+    check(t >= Z2_ROBOT_SECONDS[0] && t <= Z2_ROBOT_SECONDS[1], `z2 takes the perfect robot ${Z2_ROBOT_SECONDS.join('-')} s`, `${t.toFixed(0)} s`);
     check(objState(sim, 'aircraft') === OBJ_STATE.DONE, 'z2: shoot-down objective done', `${shot} shot down`);
     const said = new Set(notes.filter((x) => x.kind === NOTICE.RADIO).map((x) => x.key));
     for (const k of ['wave1', 'wave2', 'wave3', 'wave4', 'heavyDown', 'done']) check(said.has(`campaign.radio.z2.${k}`), `z2 radio ${k} said`);
+  }
+  section('Z2 pauses between the waves (C168)');
+  {
+    // a run that notes when each wave came and was gone, and how long its radio line waited for the lines before it.
+    // how: shoot = raiders in reach of the ramp are shot down (else they all fly off, the ramp is kept whole), mechs = the
+    // Venus mechs are destroyed at once (else nobody can hurt them: they stay to the end)
+    const z2Pace = (difficulty, { shoot, mechs }) => {
+      const sim = z2Sim({ seed: 5, options: { ...session.arenaOptions, campaign: { ...session.arenaOptions.campaign, difficulty } } });
+      const cps = sim.campaign, p = sim.player, ramp = cps.plan.zones[0], ri = objIndex(sim, 'ramp');
+      p.invulnerable = true;
+      const waves = Z2_WAVES.map((ids) => ids.map((id) => cps.plan.groups.findIndex((g) => g.id === id)));
+      const start = [], gone = [];
+      let radioFree = 0, radioWait = 0;
+      const watch = (s) => {   // before every tick: the state the last one left
+        waves.forEach((gs, w) => {
+          if (start[w] === undefined && cps.spawned[gs[0]]) start[w] = cps.time;
+          if (start[w] !== undefined && gone[w] === undefined && gs.every((gi) => groupDestroyed(s, gi))) gone[w] = cps.time;
+        });
+        for (let k = 0; k < cps.outCount; k++) {
+          const n = cps.out[k];
+          if (n.kind !== NOTICE.RADIO) continue;
+          const chars = Math.max((cs[n.key] ?? '').length, (en[n.key] ?? '').length);
+          const R = CAMPAIGN_RADIO, from = Math.max(radioFree, cps.time);
+          if (/\.wave\d$/.test(n.key)) radioWait = Math.max(radioWait, from - cps.time);
+          radioFree = from + Math.min(R.maxSeconds, Math.max(R.minSeconds, chars * R.secondsPerChar)) + R.gapSeconds;
+        }
+        for (let i = 1; i < s.mechs.length; i++) {
+          const m = s.mechs[i];
+          if (m.team === p.team) continue;
+          if (!mechs) m.invulnerable = true;   // else the two guard tanks destroy them about 45 s after they came
+          else if (m.alive) kill(s, m);
+        }
+        if (!shoot) { cps.objHp[ri] = cps.plan.objectives[ri].hp; return; }
+        for (const v of s.vehicles.list) {
+          if (v.alive && v.team !== p.team && v.air && Math.hypot(v.x - ramp.x, v.z - ramp.z) < ROBOT_FLAK_RANGE) wreck(s, v);
+        }
+      };
+      stepFor(sim, cps.plan.timeLimit + 5, null, watch);
+      return { sim, start, gone, end: cps.time, radioWait, won: sim.result === RESULT.WIN };
+    };
+    const at = (list) => list.map((x) => x.toFixed(1)).join(' / ');
+    const inTime = (r) => r.start.length === Z2_WAVES.length && r.start.every((x, w) => x <= Z2_LATEST[w] + PACE_TOLERANCE);
+    const breathers = (r) => r.start.slice(1).map((x, w) => x - r.gone[w]);
+    for (const difficulty of ['easy', 'normal', 'hard']) {
+      for (const shoot of [true, false]) {
+        const r = z2Pace(difficulty, { shoot, mechs: true });
+        const label = `z2 ${difficulty}, ${shoot ? 'raiders shot down' : 'raiders fly off'}`;
+        check(r.won && inTime(r), `${label}: won, no wave later than ${Z2_LATEST.join(' / ')} s`, `waves at ${at(r.start)}, end ${r.end.toFixed(0)} s`);
+        check(breathers(r).every((x) => Math.abs(x - Z2_BREATHER) <= PACE_TOLERANCE), `${label}: the next wave ${Z2_BREATHER} s after the last one is gone`, at(breathers(r)));
+        check(r.radioWait <= Z2_RADIO_WAIT, `${label}: a wave is announced at once (radio free)`, `waited at most ${r.radioWait.toFixed(1)} s`);
+      }
+    }
+    const slow = z2Pace('normal', { shoot: true, mechs: false });
+    check(slow.won && inTime(slow) && Math.abs(slow.start[3] - slow.start[2] - Z2_MECHS_WAIT) <= PACE_TOLERANCE,
+      `z2, Venus mechs left alive: wave 4 comes ${Z2_MECHS_WAIT} s after wave 3 (not sooner, not blocked)`, `waves at ${at(slow.start)}`);
+    // the script trigger's `or`: bad conditions are reported, good ones are plan triggers of one range
+    const p2 = (or) => planCampaign(modeRules, { ...session.arenaOptions.campaign, script: { ...session.arenaOptions.campaign.script,
+      triggers: [{ on: { type: 'time', s: 5 }, or, do: [{ type: 'win' }] }] } });
+    const good = p2([{ type: 'groupDestroyed', groups: ['jets1', 'lasers'], delay: 2 }, { type: 'groupSpawned', group: 'jets1' }]).plan.triggers;
+    check(good.length === 3 && good.every((t) => t.from === 0 && t.to === 3) && good[1].groups.length === 2 && good[1].delay === 2, 'trigger or: 3 conditions, one range');
+    const bad = p2([{ type: 'groupDestroyed', groups: ['nobody'] }, { type: 'groupDestroyed', groups: [] }, { type: 'maybe' }]);
+    const before = p2(undefined).problems.length;
+    check(bad.plan.triggers.length === 1 && bad.problems.length === before + 3, 'trigger or: bad conditions left out and reported', bad.problems.slice(before).join('; '));
   }
   section('Z2 without defence (the raid must win)');
   {

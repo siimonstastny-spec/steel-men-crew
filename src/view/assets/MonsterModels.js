@@ -115,7 +115,8 @@ async function texturesOf(entry, file, model) {
   for (let i = 0; i < sizes.length; i++) if (sizes[i] <= want.size && (pick < 0 || sizes[i] > sizes[pick])) pick = i;
   if (pick < 0) for (let i = 0; i < sizes.length; i++) if (pick < 0 || sizes[i] < sizes[pick]) pick = i;
   const suffix = pick === 0 ? '' : `_${sizes[pick]}`;
-  const url = (name) => modelFileUrl(`${name}${suffix}.png`);
+  const dir = file.slice(0, file.lastIndexOf('/') + 1);   // [C162] 'next/warden': its textures lie next to it
+  const url = (name) => modelFileUrl(`${dir}${name}${suffix}.png`);
   const urls = [url(spec.albedo), url(spec.glow)];
   const useNormal = want.normal && typeof spec.normal === 'string';
   if (useNormal) urls.push(url(spec.normal));
@@ -281,7 +282,8 @@ function measureTips(model) {
   const pos = model.lods[0].attributes.position, info = model.lods[0].attributes.monInfo;
   for (const name of Object.keys(model.bones)) {
     const b = MONSTER_BONES.indexOf(name);
-    if (name.startsWith('paw')) { measureSole(model, name, pos, info, b); continue; }
+    // [C162] toe = toes with a joint of their own
+    if (name.startsWith('paw') || name.startsWith('toe')) { measureSole(model, name, pos, info, b); continue; }
     if (!name.startsWith('shin') || model.bones[`paw${name.slice(4)}`]) continue;
     let low = Infinity;
     for (let i = 0; i < pos.count; i++) if (info.getX(i) === b && pos.getY(i) < low) low = pos.getY(i);

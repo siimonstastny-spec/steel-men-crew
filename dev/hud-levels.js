@@ -17,6 +17,8 @@
 // uses) on 4:3 / 16:9 / 19.5:9 / 21:9 and a landscape phone x hudScale min / 1 / max x touchScale min / max x HUD levels
 // x cockpits x left-handed x touch shown x Defense, the mask joysticks within the console limit (model measured), the
 // glass side labels (cs / en) within COCKPIT_GLASS.fit.labelHalf.
+// Block C172: the arm shield's durability row (checkC172); C46's layouts run with and without a shield arm.
+// [C172 radio] the campaign radio window placed by the HUD's layout (checkRadio: the real Radio, measured on this page).
 // Open dev/hud-levels.html through the local server; results print on the page.
 import {
   HUD_LEVELS, CONTROLS_DEFAULTS, CONTROLS_RANGES, CONTROL_LAYOUT, COCKPIT_CONSOLE, COCKPIT_MASK, COCKPIT_RINGS,
@@ -42,8 +44,14 @@ import { litOf } from '../src/view/cockpit/hudValues.js';
 import { innerMaxPx, innerMaxWithFloor, placeSideScreen } from '../src/view/cockpit/sideScreens.js';   // [C41 QA], [C44 QA], [C46 QA]
 import {
   createHudFit, createHudFitInput, energyShift, fitHud, glassEnergyBoxes, glassShieldBoxes, glassTextScale, hudViewScale,
-  overlaps, shieldShift,
-} from '../src/view/cockpit/hudFit.js';   // [C46]
+  overlaps, shieldShift, glassTapeBox, glassTapeShift, glassArmBox,
+} from '../src/view/cockpit/hudFit.js';   // [C46], [C164 fix] tape
+import { CAMPAIGN_HUD } from '../src/config.js';   // [C164 fix]
+import { HUD_ARM_SHIELD } from '../src/config.js';   // [C172]
+import { AUDIO_DEFAULTS, CAMPAIGN_RADIO, SUBTITLE_SIZES } from '../src/config.js';   // [C172 radio]
+import { createRadioPlace, placeRadio } from '../src/view/cockpit/hudFit.js';
+import { Radio } from '../src/view/campaign/Radio.js';
+import { portraitFaceHtml } from '../src/portraits/html.js';
 import csTexts from '../src/i18n/cs.js';   // [C46] glass label widths
 import enTexts from '../src/i18n/en.js';
 
@@ -249,6 +257,9 @@ async function run() {
     await checkSideScreens(data);   // [C41 QA]
   }
   await checkC46(data);   // [C46] (data may be null: config ring / model)
+  checkC164(data);   // [C164 fix] heading tape off the campaign panel
+  checkC172(data);   // [C172] arm shield durability row
+  checkRadio(data);  // [C172 radio] campaign radio off the HUD readouts
 
   // --- [C37] cockpit by the drawn body (cockpitKeyFor; mock catalog, no faction names in the code)
   const cat = {
@@ -643,6 +654,223 @@ async function checkSideScreens(data) {
   }
 }
 
+// [C164 fix] heights (CSS px) of the mission panel's lasting rows (HudMission.js CSS; the panel does not scale): objective
+// on one / two lines, time left, air raid, boss bar; gap = between the rows
+const MISSION_PX = { line: 18.2, objPad: 8, time: 15.6, raid: 18.9, boss: 33, gap: 4 };
+
+/**
+ * [C164 fix] Campaign: the heading tape (letters, degrees, legs marker) stays off the mission panel at the top centre
+ * (glassTapeShift, the very shift GlassHud uses), inside the view, and the stats panel / glass sides stay off the moved
+ * tape (fitHud with the same shift). All rows (raid + boss) at once: only the tape itself is checked.
+ */
+function checkC164(data) {
+  const R = CONTROLS_RANGES.hudScale, M = MISSION_PX;
+  const variants = { earth: COCKPIT_GLASS, venus: COCKPIT_GLASS_VENUS, mercury: COCKPIT_GLASS_MERCURY, mars: COCKPIT_GLASS_MARS };
+  const ids = data ? Object.keys(data.factions ?? {}) : [];
+  const steady = (n) => n * M.line + M.objPad + M.gap + M.time;
+  const panels = [['1 line', steady(1), true], ['2 lines', steady(2), true],
+    ['2 lines + raid + boss', steady(2) + 2 * M.gap + M.raid + M.boss, false]];
+  const screens = [...SCREENS, { name: '1600x900', w: 1600, h: 900 }, { name: 'phone 800x360', w: 800, h: 360 }];
+  const fi = createHudFitInput(), fo = createHudFit(), L = createControlLayout(), box = { half: 0, y0: 0, y1: 0 };
+  let n = 0, bad = '', sideBad = '', phoneBad = '';
+  for (const [name, G] of Object.entries(variants)) {
+    const id = ids.find((f) => resolveCockpitStyle(data, f).layout === name);
+    const ring = id ? resolveCockpitStyle(data, id).glass.ring : COCKPIT_DATA.glass.ring;
+    const T = G.tape;
+    for (const sc of screens) {
+      const k = sc.h / G.unitsPerHeight;
+      computeControlLayout(sc.w, sc.h, { ...CONTROLS_DEFAULTS }, CONTROL_LAYOUT, L);
+      for (const hs of [R.min, 1, R.max]) {
+        const f = glassTextScale(G, hs, k) / hs;
+        glassTapeBox(G, box, f);
+        // what is over the line: the box, but the Mars legs marker (drawn over the line, the box has it under it)
+        const over = Math.max(T.y - box.y0, name === 'mars' ? T.markerDy : 0) * hs, under = (box.y1 - T.y) * hs;
+        for (const [pname, height, sides] of panels) {
+          const p0 = CAMPAIGN_HUD.topPx / k, p1 = (CAMPAIGN_HUD.topPx + height) / k;
+          const dy = glassTapeShift(G, hs, f, p0, p1);
+          const y0 = T.y + dy - over, y1 = T.y + dy + under;
+          const tag = `${name}, ${sc.name}, HUD ${Math.round(hs * 100)} %, ${pname}`;
+          n++;
+          if ((y0 < p1 && y1 > p0) || y0 < 0 || y1 > G.unitsPerHeight) {
+            bad += ` ${tag}: tape ${y0.toFixed(0)}..${y1.toFixed(0)} panel ${p0.toFixed(0)}..${p1.toFixed(0)};`;
+          }
+          if (sc.h <= 400 && y1 > p0) phoneBad += ` ${tag}: shift ${dy.toFixed(0)};`;
+          if (!sides) continue;
+          for (const touchOn of [false, true]) {
+            Object.assign(fi, { w: sc.w, h: sc.h, hudScale: hs, level: 'light', cockpit: name, ring, controls: L, touchOn, tapeDy: dy });
+            fitHud(fi, fo);
+            const b = fo.boxes.tape;
+            for (const part of ['tl', 'glassL', 'glassR']) {
+              const a = fo.boxes[part];
+              if (a.on && overlaps(a, b.x0, b.y0, b.x1, b.y1)) sideBad += ` ${tag}${touchOn ? ', touch' : ''}: ${part};`;
+            }
+          }
+        }
+      }
+    }
+  }
+  check(`C164: heading tape off the mission panel and in the view (${n} layouts)`, !bad, bad.trim());
+  check('C164: phone keeps the tape over the mission panel', !phoneBad, phoneBad.trim());
+  check('C164: stats panel and glass sides off the moved tape (1-2 line objective)', !sideBad, sideBad.trim());
+  check('C164: no shift without a panel in the way', Object.values(variants).every((G) => glassTapeShift(G, 1, 1, 900, 950) === 0));
+}
+
+/**
+ * [C172] Arm shield durability row (docs/notes/c172-arm-shield-hud.md): under the arm's readiness bar and inside the box
+ * the fit reserves, on screen, off the mission panel / tape and the torso / legs rows; its texts (cs / en) fit the bar.
+ * The overlaps with the panels, glass sides and touch targets are part of checkC46 (", shield arm").
+ */
+function checkC172(data) {
+  const R = CONTROLS_RANGES.hudScale, A = HUD_ARM_SHIELD.glass, F = ARENA_HUD.fit;
+  const variants = { earth: COCKPIT_GLASS, venus: COCKPIT_GLASS_VENUS, mercury: COCKPIT_GLASS_MERCURY, mars: COCKPIT_GLASS_MARS };
+  // bottom of the readiness bar of an arm without a magazine (units below weapons.y)
+  const barEnd = {
+    earth: (W) => W.barGap + W.barH, venus: (W) => W.pillDy + W.pillH,
+    mercury: (W) => W.barDy + W.barH / 2 + W.headH / 2, mars: (W) => W.blockDy + W.blockS,
+  };
+  const ids = data ? Object.keys(data.factions ?? {}) : [];
+  const screens = [...SCREENS, { name: '1600x900', w: 1600, h: 900 }, { name: 'phone 800x360', w: 800, h: 360 }];
+  const fi = createHudFitInput(), fo = createHudFit(), L = createControlLayout(), box = { half: 0, y0: 0, y1: 0 };
+  let n = 0, rowBad = '', viewBad = '', auxBad = '';
+  for (const [name, G] of Object.entries(variants)) {
+    const W = G.weapons;
+    if (W.shieldDy < barEnd[name](W) + G.rim) rowBad += ` ${name}: row ${W.shieldDy} over the bar ${barEnd[name](W).toFixed(1)};`;
+    const id = ids.find((f) => resolveCockpitStyle(data, f).layout === name);
+    const ring = id ? resolveCockpitStyle(data, id).glass.ring : COCKPIT_DATA.glass.ring;
+    for (const sc of screens) {
+      const k = sc.h / G.unitsPerHeight;
+      computeControlLayout(sc.w, sc.h, { ...CONTROLS_DEFAULTS }, CONTROL_LAYOUT, L);
+      for (const hs of [R.min, 1, R.max]) {
+        const f = glassTextScale(G, hs, k) / hs;
+        glassArmBox(G, box, f, 0, true);
+        if (W.y + W.shieldDy + A.h * f > box.y1 + 1e-6 || (A.w * f) / 2 > box.half + 1e-6) rowBad += ` ${name} ${sc.name} ${hs}: out of the box;`;
+        for (const level of HUD_LEVELS) {
+          for (const touchOn of [false, true]) {
+            Object.assign(fi, { w: sc.w, h: sc.h, hudScale: hs, level, cockpit: name, ring, controls: L, touchOn,
+              armShield: false, auxRows: 2 });
+            fitHud(fi, fo);
+            const B = fo.boxes;
+            // 4:3 with touch: readouts raised over the control targets reach the slot rows without a shield too (older,
+            // note: found) - only an overlap the shield row adds fails
+            const before = level !== 'full' && (overlaps(B.armL, B.aux.x0, B.aux.y0, B.aux.x1, B.aux.y1)
+              || overlaps(B.armR, B.aux.x0, B.aux.y0, B.aux.x1, B.aux.y1));
+            fi.armShield = true;
+            fitHud(fi, fo);
+            n++;
+            const tag = `${name}, ${sc.name}, HUD ${Math.round(hs * 100)} %, ${level}${touchOn ? ', touch' : ''}`;
+            if (level === 'full') {   // the DOM boxes: state rows + the shield row end above the torso / legs rows
+              const down = sc.h / 2 + F.crossArmTopPx * fo.s + (F.crossArmHeightPx + F.crossArmShieldPx) * fo.t;
+              if (B.cross.y1 < down - 1e-6 || B.aux.y0 < down) auxBad += ` ${tag};`;
+              continue;
+            }
+            for (const arm of [B.armL, B.armR]) {
+              if (arm.x0 < 0 || arm.x1 > sc.w || arm.y1 > sc.h || overlaps(arm, B.tape.x0, B.tape.y0, B.tape.x1, B.tape.y1)) viewBad += ` ${tag};`;
+              if (!before && overlaps(arm, B.aux.x0, B.aux.y0, B.aux.x1, B.aux.y1)) auxBad += ` ${tag};`;
+            }
+          }
+        }
+      }
+    }
+  }
+  check('C172: shield row under the readiness bar, inside the reserved arm box', !rowBad, rowBad.trim());
+  check(`C172: arm readouts with the shield row on screen and off the heading tape (${n} layouts)`, !viewBad, viewBad.trim());
+  check('C172: arm readouts with the shield row off the torso / legs rows', !auxBad, auxBad.trim());
+  // texts: the i18n keys exist and fit (the dev page's fallback font is wider than the game's)
+  const ctx = document.createElement('canvas').getContext('2d');
+  for (const [lang, dict] of [['cs', csTexts], ['en', enTexts]]) {
+    const keys = ['arena.hud.armShield', 'arena.hud.armShieldBroken', 'arena.hud.shieldUp'];
+    const missing = keys.filter((key) => !dict[key]);
+    check(`C172: texts exist (${lang})`, missing.length === 0, missing.join(', '));
+    ctx.font = COCKPIT_GLASS.font.replace('{px}', String(A.size));
+    let widest = 0;
+    for (const key of keys.slice(0, 2)) widest = Math.max(widest, ctx.measureText(String(dict[key] ?? key).toLocaleUpperCase()).width);
+    check(`C172: glass texts fit the bar (${lang})`, widest * A.squeeze <= A.w - 2 * A.padX, `${widest.toFixed(0)} of ${A.w - 2 * A.padX} units`);
+    ctx.font = `${HUD_ARM_SHIELD.panel.fontPx}px system-ui, sans-serif`;
+    widest = 0;
+    for (const key of keys) widest = Math.max(widest, ctx.measureText(String(dict[key] ?? key).toLocaleUpperCase()).width);
+    check(`C172: full level texts fit the arm box (${lang})`, widest <= F.crossArmWidthPx, `${widest.toFixed(0)} of ${F.crossArmWidthPx} px`);
+  }
+}
+
+// [C172 radio] a usual radio line (about two lines in the window) and the speaker name, for the measured window
+const RADIO_TEST_NAME = 'Velitelka Dral';
+const RADIO_TEST_TEXT = 'Tady Dral. Druhá vlna míří k jižní bráně, drž se u stožárů a nenech je projít k hangáru.';
+
+/**
+ * [C172 radio] Campaign radio in the mission HUD (docs/notes/c172-arm-shield-hud.md): hudFit.placeRadio with the HUD's
+ * layout and the window of the real Radio measured on this page (portrait, name, RADIO_TEST_TEXT) over cockpits x
+ * screens x HUD size min / 1 / max x levels x touch shown x shield arm + torso / legs rows x subtitle sizes.
+ * Computers (view height > 400 px), text medium: clear of the crosshair group, arm readouts, torso / legs rows and touch
+ * buttons (and the gap). Every screen, text medium / large: never over the crosshair group, arm readouts or torso / legs
+ * rows - but the phone at HUD size max (no room, note). Places that are not clear are listed (phones with touch: over a
+ * control target's box). The cutscene radio is not placed by the HUD.
+ */
+function checkRadio(data) {
+  const R = CONTROLS_RANGES.hudScale, RC = CAMPAIGN_RADIO;
+  const ids = data ? Object.keys(data.factions ?? {}) : [];
+  const screens = [...SCREENS, { name: '1600x900', w: 1600, h: 900 }, { name: 'phone 800x360', w: 800, h: 360 }];
+  const stage = document.createElement('div');
+  stage.style.cssText = 'position: absolute; left: -10000px; top: 0; width: 2000px; height: 1000px; visibility: hidden;';
+  document.body.appendChild(stage);
+  let size = 'medium';
+  const radio = new Radio({ root: stage, base: '../', getAudio: () => ({ ...AUDIO_DEFAULTS, subtitleSize: size }) });
+  radio.faceEl.innerHTML = portraitFaceHtml(null, { size: RC.portraitPx, base: '../' });
+  radio.nameEl.textContent = RADIO_TEST_NAME;
+  radio.textEl.textContent = RADIO_TEST_TEXT;
+  const fi = createHudFitInput(), fo = createHudFit(), L = createControlLayout(), P = createRadioPlace();
+  const sizes = SUBTITLE_SIZES.filter((s) => s === 'medium' || s === 'large' || s === 'huge');
+  let n = 0, deskBad = '', readBad = '', notClear = 0, notClearList = '', minH = Infinity;
+  for (const name of Object.keys(COCKPIT_LAYOUTS)) {
+    const id = ids.find((f) => resolveCockpitStyle(data, f).layout === name);
+    const ring = id ? resolveCockpitStyle(data, id).glass.ring : COCKPIT_DATA.glass.ring;
+    for (const sc of screens) {
+      computeControlLayout(sc.w, sc.h, { ...CONTROLS_DEFAULTS }, CONTROL_LAYOUT, L);
+      for (const hs of [R.min, 1, R.max]) for (const level of HUD_LEVELS) for (const touchOn of [false, true]) {
+        for (const [shield, aux] of [[false, 0], [true, 2]]) for (const s of sizes) {
+          size = s;
+          radio.applySettings();
+          Object.assign(fi, { w: sc.w, h: sc.h, hudScale: hs, level, cockpit: name, ring, controls: L, touchOn,
+            armShield: shield, auxRows: aux });
+          fitHud(fi, fo);
+          placeRadio(fi, fo, radio.heightOf, P);
+          n++;
+          minH = Math.min(minH, P.height);
+          const tag = `${name}, ${sc.name}, HUD ${Math.round(hs * 100)} %, ${level}${touchOn ? ', touch' : ''}${shield ? ', shield + rows' : ''}, ${s}`;
+          const x0 = P.left, y0 = P.top, x1 = P.left + P.width, y1 = P.top + P.height;
+          // in the lower half of the view (a window taller than that starts at the centre)
+          if (x0 < -1e-6 || x1 > sc.w + 1e-6 || y0 < sc.h / 2 - 1e-6 || (y1 > sc.h + 1e-6 && P.height <= sc.h / 2)) {
+            readBad += ` ${tag}: off the view half;`;
+          }
+          if (sc.h > 400 && s === 'medium' && !P.ok) deskBad += ` ${tag} (${P.cost.toFixed(2)});`;
+          const phoneMax = sc.h <= 400 && hs >= R.max - 1e-6;
+          if (s !== 'huge' && !phoneMax) {
+            for (const part of ['cross', 'aux', 'armL', 'armR']) {
+              if (fo.boxes[part].on && overlaps(fo.boxes[part], x0, y0, x1, y1)) readBad += ` ${tag}: ${part};`;
+            }
+          }
+          if (!P.ok) {
+            notClear++;
+            if (notClearList.length < 600) notClearList += ` ${tag};`;
+          }
+        }
+      }
+    }
+  }
+  size = 'medium';
+  check(`C172 radio: measured window (${n} layouts, lowest ${minH.toFixed(0)} px)`, minH > RC.portraitPx, 'the window was not measured');
+  check('C172 radio: computers, text medium - clear of the crosshair group, readouts, torso / legs rows and touch buttons',
+    !deskBad, deskBad.trim());
+  check('C172 radio: never over the crosshair group, arm readouts or torso / legs rows (text medium / large; phone at HUD max: note)',
+    !readBad, readBad.trim());
+  check(`C172 radio: places without a clear band (the least covered; phones with touch, large texts): ${notClear} of ${n}`, true,
+    notClearList.trim());
+  const cut = new Radio({ root: stage, base: '../', placement: 'cutscene' });
+  check('C172 radio: the cutscene radio is not placed by the HUD', cut.root === null && cut.layer.classList.contains('smc-radio-cutscene'));
+  cut.dispose();
+  radio.dispose();
+  stage.remove();
+}
+
 /**
  * [C46] HUD by the view size (docs/notes/c46-hud-viewport.md). All boxes come from fitHud, the function Hud.js lays the
  * HUD out with (CSS px): DOM stats panel (tl), torso / legs panel (centre), Defense panel (def), crosshair group; glass tape, arm
@@ -726,7 +954,9 @@ async function checkC46(data) {
           for (const level of HUD_LEVELS) {
             for (const cockpit of Object.keys(COCKPIT_LAYOUTS)) {
               for (const touchOn of [true, false]) {
-                for (const defense of [false, true]) {
+                // [C172] shield = a shield arm: the durability row under the arm readouts
+                for (const [defense, shield] of [[false, false], [true, false], [false, true], [true, true]]) {
+                  fi.armShield = shield;
                   const f = fit(sc.w, sc.h, hs, level, cockpit, ringOf[cockpit], touchOn, mirror, defense, sc);
                   const B = f.boxes;
                   n++;
@@ -750,7 +980,7 @@ async function checkC46(data) {
                     }
                   }
                   const tag = `${sc.name}, HUD ${pct(hs)}, touch ${ts}, ${level}, ${cockpit}${touchOn ? ', touch shown' : ''}`
-                    + `${mirror ? ', left-handed' : ''}${defense ? ', Defense' : ''}`;
+                    + `${mirror ? ', left-handed' : ''}${defense ? ', Defense' : ''}${shield ? ', shield arm' : ''}`;
                   if (hit) {
                     bad++;
                     if (bad <= MAX_SHOWN) check(`C46: HUD parts apart (${tag})`, false, hit.trim());
@@ -774,6 +1004,7 @@ async function checkC46(data) {
       }
     }
   }
+  fi.armShield = false;
   check(`C46: DOM panels / glass / touch buttons / ears apart and on screen in all ${n} layouts`, bad === 0,
     bad ? `${bad} failing${bad > MAX_SHOWN ? ` (first ${MAX_SHOWN} listed above)` : ''}` : '');
   lines.push(`INFO C46: smallest glass side scale ${minGlass.toFixed(2)} (${minGlassTag}); arm readouts / tape touching a touch`

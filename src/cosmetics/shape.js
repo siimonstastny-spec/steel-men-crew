@@ -1,7 +1,7 @@
 // STEEL MEN: Crew - cosmetics (block C18): shape checks of cosmetic data that is stored or arrives from outside (profile, network;
 // data/missions.json until C90). Only the form is checked here (ids, at most one item per slot); whether an item exists, fits the slot and
 // the faction is checked against the catalog (catalog.js / loadout.js). Pure, no catalog needed (Profile.js and net use it).
-import { COSMETIC_LIMITS } from '../config/cosmetics.js';
+import { COSMETIC_LIMITS, COSMETIC_SLOT_RENAMES } from '../config/cosmetics.js';
 
 const L = COSMETIC_LIMITS;
 const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -9,18 +9,26 @@ const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 export const validCosmeticId = (v) => typeof v === 'string' && L.idPattern.test(v);
 export const validCosmeticSlot = (v) => typeof v === 'string' && L.slotPattern.test(v);
 
+/** [C177] The current id of a slot: an old stored key (COSMETIC_SLOT_RENAMES, e.g. head -> headSet) or the slot itself */
+export const currentCosmeticSlot = (slot) => (Object.hasOwn(COSMETIC_SLOT_RENAMES, slot) ? COSMETIC_SLOT_RENAMES[slot] : slot);
+
 /**
  * Loadout cosmetics { slot: id | null } made valid in form: own keys only, valid slot names, valid ids, at most
  * COSMETIC_LIMITS.maxSlots slots; empty slots (null) are left out. Returns a fresh object or null when nothing is worn.
+ * [C177] Migration: an old slot key (COSMETIC_SLOT_RENAMES) is moved to its new key, so saved profiles, transfer codes and older
+ * network clients keep what they wear ({ head: 'bunny_ears', headSkin: 'skull' } -> { headSet: 'bunny_ears', makeup: 'skull' }).
+ * When both the old and the new key hold an item, the new key wins. Idempotent: a clean result comes back unchanged.
  */
 export function cleanCosmeticsShape(v) {
   if (!isObject(v)) return null;
   const out = {};
   let n = 0;
-  for (const slot of Object.keys(v)) {
+  for (const key of Object.keys(v)) {
     if (n >= L.maxSlots) break;
-    const id = v[slot];
-    if (!validCosmeticSlot(slot) || !validCosmeticId(id)) continue;
+    const id = v[key];
+    if (!validCosmeticSlot(key) || !validCosmeticId(id)) continue;
+    const slot = currentCosmeticSlot(key);   // [C177] an old key: skipped when the new key holds a valid item (it wins)
+    if (slot !== key && Object.hasOwn(v, slot) && validCosmeticId(v[slot])) continue;
     out[slot] = id;
     n++;
   }

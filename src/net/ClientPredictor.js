@@ -34,7 +34,7 @@
 //   on a new snapshot: pred.reconcile(snap, client)       // client.commandAt(tick) = own command history
 //   every frame: pred.update(dt); pred.writeTo(mirror.mechs[me]);
 
-import { createMech, resetMech, restartRefill, stepArmRaise, stepMagazineRefill, stepMechBody } from '../sim/mech.js';
+import { afterShot, createMech, resetMech, restartRefill, stepArmRaise, stepMagazineRefill, stepMechBody } from '../sim/mech.js';
 import { addHeat } from '../sim/heat.js';
 import { WEAPON_TYPES } from '../sim/weapons.js';
 import { eyePosition, muzzlePoint } from '../sim/aim.js';
@@ -48,7 +48,12 @@ import { predictWork } from '../sim/structures.js';   // [C74]
 import { holdPose, dragMech } from '../sim/monsters.js';   // [C109 C111] the hold's cockpit tilt by the monster's head, [C112] the pull's drag
 import { huntScale } from '../sim/defense.js';         // ... at its wave size (as NetMirror / spawnHunt)
 import { stepMechStatus, clearMechStatus } from '../sim/monsterSig.js';   // [C113] statuses of the ranged signatures
-import { applyAuxSlots, applyMechExtras, applyActive, copyCommand, createNetCommand } from './protocol.js';
+import { applyAuxSlots, applyMechExtras, applyActive, applyParts, copyCommand, createNetCommand } from './protocol.js';
+// [C180] new parts: the reactor's heat, the pull of an enemy's harpoon
+import { applyRate, stepReactor } from '../sim/partMechanics.js';
+import { harpoonTug } from '../sim/harpoon.js';
+import { ACT_KIND, activeOf } from '../sim/activeAbilities.js';
+import { HARPOON_PHASE, HARPOON_TARGET } from '../sim/events.js';
 // [C85 fix, review defect 4] torso / legs slots predicted like the arms: the same timer step as the host (stepAuxSlot),
 // a shot = a predicted AUX_FIRE queued with the arm shots under the index auxShotIndex(k) (< 0; NetMirror)
 import { ABILITY_FLAGS, auxMuzzle, resetAux, stepAuxSlot } from '../sim/auxWeapons.js';
@@ -82,6 +87,8 @@ export class ClientPredictor {
     this.last = createNetCommand();
     // [C112] the pull's drag at the last snapshot (reconcile): the monster's place, gap, speed (0 = not pulled), step height
     this.pullX = 0; this.pullZ = 0; this.pullGap = 0; this.pullSpeed = 0; this.pullStep = 0;
+    // [C180] the enemy harpoon that holds the own mech at the last snapshot (#findHook), own shot this tick, place in a salvo
+    this.hook = null; this.hookX = 0; this.hookZ = 0; this.fired = false; this.salvoAt = 0;
     const n = NET_PREDICT.historyTicks;
     this.ringTick = new Int32Array(n);
     this.ringX = new Float64Array(n);
@@ -90,6 +97,7 @@ export class ClientPredictor {
     const q = NET_PREDICT.shotQueue;
     this.shotArm = new Int8Array(q);
     this.shotTick = new Int32Array(q);
+    this.shotBarrel = new Uint8Array(q);   // [C180] muzzle of a double cannon / place in a drone salvo
     this.shotX = new Float64Array(q); this.shotY = new Float64Array(q); this.shotZ = new Float64Array(q);
     this.shotStart = 0;
     this.shotCount = 0;
@@ -137,6 +145,7 @@ export class ClientPredictor {
     resetMech(this.mech);
     resetEnergy(this.ctx, this.mech);
     this.tick = 0;
+    this.hook = null;         // [C180]
     this.ringTick.fill(-1);
     this.firedUntil = 0;      // newest tick whose shots were queued (a replay never queues them again)
     this.endTick = NO_END;    // last host tick of the round (decided: S + the rest of roundEndDelay); no shots after it
@@ -180,8 +189,14 @@ export class ClientPredictor {
       // [C112 review] at the beak the host lets go (stepDrag: arriveDistance) - so does the prediction
       if (left <= this.ctx.rules.defense.hunter.signatures.arriveDistance) { this.pullSpeed = 0; this.mech.pulledBy = -1; }
     }
+    this.fired = false;   // [C180] did it shoot this tick (reactor torso)
     this.#stepArms(cmd, tick, tick <= this.endTick);
     this.#stepAux(cmd, tick, tick <= this.endTick);   // [C85 fix] after the arms, as ArenaSim (stepAux)
+    // [C180] held by a harpoon at S: the host's pull towards the bearer's place at S; then the fire rate of the next tick
+    // (the aura as at S, the reactor's heat counted on), in the host's order (ArenaSim.step)
+    if (this.hook) harpoonTug(this.ctx, this.mech, this.hookX, this.hookZ, this.hook, this.dt);
+    stepReactor(this.ctx.world.parts, this.mech, this.fired, this.dt);
+    applyRate(this.mech);
     stepServiceMech(this.ctx, this.mech, this.dt);   // [C60] repair / end of the service, as ArenaSim at the tick's end
     if (tick > this.firedUntil) this.firedUntil = tick;
     this.tick = tick;
@@ -212,7 +227,7 @@ export class ClientPredictor {
       } else trigger = arm.alive && !busy && cmd[mt.trigger] === true;
       arm.trigger = trigger;
       if (busy) { arm.raiseShot = false; arm.swingTimer = -1; }   // as stepMechWeapons
-      if (!arm.alive) { arm.reloadTimer = 0; arm.swingTimer = -1; arm.raise = 0; arm.raiseShot = false; arm.beamOn = false; restartRefill(arm); continue; }
+      if (!arm.alive) { arm.reloadTimer = 0; arm.swingTimer = -1; arm.raise = 0; arm.raiseShot = false; arm.beamOn = false; arm.barrel = 0; restartRefill(arm); continue; }
       // [C13] arm raise as stepMechWeapons: a press on a lowered arm commits one shot; fire only with the arm up
       if (m.overheated || arm.reloadTimer > 0 || arm.handler.step) arm.raiseShot = false;
       else if (trigger && arm.raise < 1) arm.raiseShot = true;
@@ -234,6 +249,7 @@ export class ClientPredictor {
         } else arm.swingTimer = Math.max(0, arm.swingTimer - dt);
         if (arm.swingTimer > 0 || arm.raise < 1) continue;
         arm.swingTimer = -1;
+        this.fired = true;   // [C180]
         if (live) this.#shot(i, tick);
         arm.cooldown = w.fireInterval / m.fireRateFactor;
         addHeat(ctx, m, w.heatPerShot);
@@ -243,6 +259,7 @@ export class ClientPredictor {
         const on = trigger && !m.overheated && arm.raise >= 1;
         if (on && !arm.beamOn && live) this.#shot(i, tick);
         arm.beamOn = on;
+        if (on) this.fired = true;   // [C180]
         if (on) addHeat(ctx, m, w.heatPerSec * dt);
         continue;
       }
@@ -250,11 +267,12 @@ export class ClientPredictor {
       if (!(trigger || arm.raiseShot) || m.overheated || arm.reloadTimer > 0 || arm.raise < 1) { if (arm.cooldown < 0) arm.cooldown = 0; continue; }
       let shots = 0;
       while (arm.cooldown <= 0 && shots < this.maxShots && !m.overheated && arm.reloadTimer <= 0) {
+        this.fired = true;   // [C180]
         if (live) this.#shot(i, tick);
         restartRefill(arm);   // [C54] as stepMechWeapons
-        arm.cooldown += w.fireInterval / m.fireRateFactor;
         shots++;
         arm.raiseShot = false;
+        afterShot(arm, m.fireRateFactor);   // [C180] cadence, the pair of a double cannon: the host's function
         addHeat(ctx, m, w.heatPerShot);
         if (w.magazine > 0 && --arm.ammo <= 0) {
           if (w.reloadTime > 0) { arm.ammo = 0; arm.reloadTimer = w.reloadTime; } else arm.ammo = w.magazine;
@@ -276,6 +294,8 @@ export class ClientPredictor {
     if (!R || !m.aux) return;
     for (let k = 0; k < m.aux.length; k++) {
       const shots = stepAuxSlot(R, m, k, cmd[ABILITY_FLAGS[k]] === true, this.dt);
+      if (shots > 0) this.fired = true;   // [C180]
+      this.salvoAt = shots > 0 ? m.aux[k].weapon.burst - m.aux[k].burstLeft - shots : 0;   // [C180] place in a drone salvo
       if (live) for (let i = 0; i < shots; i++) this.#shot(auxShotIndex(k), tick);
     }
   }
@@ -320,19 +340,20 @@ export class ClientPredictor {
     else muzzlePoint(this.ctx, m, m.arms[armIndex], eye, muzzle);
     this.shotArm[k] = armIndex; this.shotTick[k] = tick;
     this.shotX[k] = muzzle.x; this.shotY[k] = muzzle.y; this.shotZ[k] = muzzle.z;
+    this.shotBarrel[k] = armIndex < 0 ? this.salvoAt++ : m.arms[armIndex].barrel;   // [C180]
     this.shotCount++;
     this.shotsPredicted++;
   }
 
   /**
-   * Hands the queued predicted shots to fn(armIndex, tick, x, y, z) in order and empties the queue; fn returning false
+   * Hands the queued predicted shots to fn(armIndex, tick, x, y, z, barrel) in order and empties the queue; fn returning false
    * stops (the rest stays queued)
    */
   drainShots(fn) {
     const q = this.shotArm.length;
     while (this.shotCount > 0) {
       const k = this.shotStart;
-      if (fn(this.shotArm[k], this.shotTick[k], this.shotX[k], this.shotY[k], this.shotZ[k]) === false) break;
+      if (fn(this.shotArm[k], this.shotTick[k], this.shotX[k], this.shotY[k], this.shotZ[k], this.shotBarrel[k]) === false) break;
       this.shotStart = (k + 1) % q;
       this.shotCount--;
     }
@@ -387,6 +408,8 @@ export class ClientPredictor {
     applyMechExtras(s, m);   // energy split, shield, lock (energy factors follow in the next body step); [C85] stun at S
     applyAuxSlots(s, m);     // [C85] slot ammo at S (the service's needsRepair counts it, service.js); [C86] ability cooldowns
     applyActive(s, m);       // [C86] height, running jump / charge, cloak and the ability buttons held at S (press edges)
+    applyParts(s, m);        // [C180] reactor, beam ramp, own harpoon, muzzle of a double cannon at S
+    this.#findHook(snap);    // [C180] an enemy's harpoon that holds the own mech at S
     // [C109] knocked down at S (protocol v25, Monster Hunter): the replay keeps the legs standing, the torso within
     // ±pin.twist and the cockpit lying back as the host (stepMechBody); only the host knocks down / releases
     const dm = snap.defense.present && me < snap.defense.mechCount ? snap.defense.mech[me] : null;
@@ -439,6 +462,8 @@ export class ClientPredictor {
     if (ot && ot.count > 0 && snap.yourMech === me) {
       m.heat = ot.heat;
       m.energy.shield = ot.energy[0]; m.energy.weapons = ot.energy[1]; m.energy.move = ot.energy[2];
+      m.auraRate = ot.auraRate; m.reactorHeat = ot.reactorHeat; m.reactorIdle = ot.reactorIdle;   // [C180] protocol v45
+      applyRate(m);
       const nt = Math.min(ot.count, na);
       for (let i = 0; i < nt; i++) {
         const a = m.arms[i];
@@ -481,6 +506,25 @@ export class ClientPredictor {
     }
   }
 
+  /**
+   * [C180] The harpoons holding the own mech at the snapshot: slow as the host (the strongest), pulled by the first one (two
+   * at once: the host adds the second pull, the next snapshot corrects it)
+   */
+  #findHook(snap) {
+    const m = this.mech;
+    this.hook = null;
+    m.harpoonSlow = 1;
+    for (let i = 0; i < snap.mechCount && i < this.ctx.mechs.length; i++) {
+      const h = snap.mechs[i].parts.harpoon;
+      if (i === this.me || h.phase !== HARPOON_PHASE.HOLD || h.targetKind !== HARPOON_TARGET.MECH || h.targetId !== this.me) continue;
+      const a = activeOf(this.ctx.world.act, this.ctx.mechs[i], 0);   // slot 0 = the torso
+      if (!a || a.kind !== ACT_KIND.HARPOON) continue;
+      m.harpoonSlow = Math.min(m.harpoonSlow, a.slowFactor);
+      if (this.hook) continue;
+      this.hook = a; this.hookX = snap.mechs[i].x; this.hookZ = snap.mechs[i].z;
+    }
+  }
+
   /** Per drawn frame: the correction offset decays */
   update(dt) {
     if (!(dt > 0)) return;
@@ -514,6 +558,7 @@ export class ClientPredictor {
       for (let i = 0; i < ns; i++) dst.shieldUp[i] = m.shieldUp[i];
       dst.shieldRaise = m.shieldRaise; dst.shieldMove = m.shieldMove;
     }
+    dst.reactorHeat = m.reactorHeat; dst.rateBonus = m.rateBonus;   // [C180] (harpoon, beam ramp: the host's, applyDiscrete)
     // predicted arm state (HUD: ammo, cooldown, reload at once); beams and firedTick stay the host's
     const na = Math.min(dst.arms.length, m.arms.length);
     for (let i = 0; i < na; i++) {
@@ -537,6 +582,7 @@ export class ClientPredictor {
     dst.actMove = m.actMove; dst.actSlot = m.actSlot; dst.actT = m.actT; dst.actDur = m.actDur;
     dst.actFromX = m.actFromX + this.offX; dst.actFromZ = m.actFromZ + this.offZ; dst.actFromY = m.actFromY;
     dst.actToX = m.actToX + this.offX; dst.actToZ = m.actToZ + this.offZ; dst.actToY = m.actToY; dst.actApex = m.actApex;
+    dst.actGo = m.actGo; dst.actTail = m.actTail;   // [C170]
     dst.actHeld = m.actHeld; dst.cloak = m.cloak; dst.cloakSlot = m.cloakSlot;
     dst.legCos = Math.cos(dst.legYaw); dst.legSin = Math.sin(dst.legYaw);
     const t = dst.legYaw + dst.twist;

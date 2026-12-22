@@ -5,7 +5,8 @@
 //             walking goes back and forth across the cell (the view measures the walk from the drawn movement)
 //   stress    40 monsters (the pool) walking around the building, with the portals and the building (hit / destroy);
 //             "open portal" steps the open portals (1, 2, ... all, 1) through sim.defense.openPortals / openMask (C24 order)
-//   anim      walk / idle / attack loop / walk + attack cycle / death + respawn loop; "hit" flashes all and splashes
+//   ?type=warden&next=1   [C162] only the candidate model of that type (models/monsters/next/ + monsterShapesNext.js; none now, all eight are in the game), docs/notes/c162-gait.md
+//   anim      walk / run (2x the speed) / idle / attack loop / walk + attack cycle / death + respawn loop; "hit" flashes all and splashes
 //   graphics  full / reduced / minimal (GRAPHICS.defense): rebuilds the monster view (dispose check)
 // The simulation is a real ArenaSim in Defense mode that is never stepped: this page drives the monster states itself.
 // Console: window.steelMenCrew.monsters = { sim, view, scene, effects, renderer }.
@@ -22,6 +23,13 @@ import { getRenderSettings, effectScale } from '../src/core/Graphics.js';
 import { EffectsView } from '../src/view/EffectsView.js';
 import { MonstersView } from '../src/view/MonstersView.js';
 import { DefenseSceneView } from '../src/view/DefenseSceneView.js';
+import { shapesWithNext, nextType, useCandidate } from './monster-next-lib.js';   // [C162]
+
+// [C162] ?type=warden&next=1 = only this type, drawn by its candidate of models/monsters/next/ (monsterShapesNext.js): walking
+// in a circle, its own weak spot and dying time
+const QUERY = new URLSearchParams(location.search);
+const NEXT_NAME = QUERY.get('next') === '1' ? QUERY.get('type') || 'warden' : '';
+const next = { type: -1, ready: false, note: '', ref: null };
 
 const DEV = Object.freeze({
   seed: 'monsters-dev',
@@ -38,6 +46,12 @@ const DEV = Object.freeze({
   coreHitShare: 0.12,                  // 'core hit' takes this share of the building HP
   camera: { gallery: { dist: 70, height: 26, targetY: 5 }, stress: { dist: 120, height: 85, targetY: 0 } },
   infoEverySeconds: 0.25,
+  runSpeed: 2,                         // [C162] 'run' = this many times the type's speed (the game has no running yet)
+  nextRadius: 14,                    // [C162] m: a candidate walks round this circle ...
+  nextRoundSeconds: 2.5,             // ... or a wider one: at least this many s of its speed
+  nextQueue: { slow: 0.15, seconds: 14 },   // 'queue': its speed goes down to this share and up again within this time (s)
+  nextTrot: 0.6,                   // a candidate that gallops at its own speed (gaitAt): 'walk' = this share of it, 'run' = all
+  nextCamera: { dist: 2.8, height: 0.9, targetY: 0.45, distMin: 30 },   // times its height; m
 });
 
 const canvas = document.getElementById('view');
@@ -77,7 +91,7 @@ let effects = null;
 let view = null;          // MonstersView
 let defScene = null;      // DefenseSceneView (portals + building)
 const rng = new Rng(DEV.seed);
-const st = { layout: 'gallery', anim: 'cycle', acc: 0, last: 0, infoAt: 0, fps: 0, frames: 0, fpsAt: 0 };
+const st = { spots: false, layout: 'gallery', anim: 'cycle', acc: 0, last: 0, infoAt: 0, fps: 0, frames: 0, fpsAt: 0 };
 const demo = [];          // per pool slot: { t: s in the current phase, phase: 'walk'|'idle'|..., angle, r }  (stress)
 const buttons = { layout: {}, anim: {}, tier: {} };
 
@@ -100,7 +114,9 @@ function mark(group, key) { for (const [k, b] of Object.entries(buttons[group]))
 
 // ---- views -------------------------------------------------------------------------------------------------------------
 function buildViews() {
-  view = new MonstersView(scene, sim, { effects, rng });
+  view = new MonstersView(scene, sim, NEXT_NAME ? { effects, rng, shapes: shapesWithNext() } : { effects, rng });
+  next.ready = false;
+  if (st.spots) view.showWeakSpots(true);
   defScene = new DefenseSceneView(scene, sim, { effects, rng });
 }
 function disposeViews() {
@@ -177,6 +193,58 @@ function buildGallery() {
   setCamera('gallery');
 }
 
+/** [C162] Only the candidate, in the tier of its first boss wave */
+function buildNext() {
+  clearMonsters();
+  const def = sim.world.defense, t = def.types[next.type], c = DEV.galleryCenter, cam = DEV.nextCamera;
+  const slot = add(next.type, typeTiers(def, next.type)[0], c.x, c.z, DEV.galleryYaw);
+  if (slot >= 0) demo[slot].round = 0;
+  st.galleryText = `candidate ${t.id}  r ${t.radius} m  h ${t.height} m  speed ${t.speed} m/s  ${next.note}`;
+  camera.position.set(c.x, cam.height * t.height, c.z + Math.max(cam.distMin, cam.dist * t.height));
+  controls.target.set(c.x, cam.targetY * t.height, c.z);
+  controls.update();
+}
+/**
+ * [C162] The camera goes along with the candidate (its circle at full speed is wider than the view): target and camera move by
+ * as much as the monster moved, the user's turn and zoom stay
+ */
+function followNext(alpha) {
+  if (next.type < 0) return;
+  const m = sim.monsters.list.find((q) => q.active);
+  if (!m) return;
+  const x = m.prevX + (m.x - m.prevX) * alpha, z = m.prevZ + (m.z - m.prevZ) * alpha;
+  const dx = x - controls.target.x, dz = z - controls.target.z;
+  controls.target.x += dx; controls.target.z += dz;
+  camera.position.x += dx; camera.position.z += dz;
+}
+/** [C162] How fast a candidate goes against its own speed */
+function nextPace(type) {
+  if (st.anim === 'game speed') return 1;   // exactly as it goes in the game when nothing is in its way
+  if (st.anim === 'queue') {
+    const q = DEV.nextQueue;
+    return q.slow + (1 - q.slow) * (0.5 + 0.5 * Math.cos((sim.tick * sim.dt * Math.PI * 2) / q.seconds));
+  }
+  const at = shapesWithNext()[type.view.family].anim.animal?.gaitAt;
+  const gallops = Array.isArray(at) && at[0] < 1;   // it runs / gallops at its own speed
+  return st.anim === 'run' ? (gallops ? 1 : DEV.runSpeed) : st.anim === 'walk' && gallops ? DEV.nextTrot : 1;
+}
+/** [C162] How fast it goes now, in which gait (monsterPose.js stepPace) */
+function nextSpeedText() {
+  const m = sim.monsters.list.find((q) => q.active);
+  if (!m || !m.ps) return '';
+  const limbs = view.typeModel[m.type]?.limbs;
+  const gait = limbs?.quad ? `   gait ${['walk', 'trot', 'gallop'][m.ps.gear]}` : limbs?.biped?.gears ? `   gait ${['walk', 'run'][m.ps.gear]}` : '';
+  return `now ${m.ps.speed.toFixed(1)} m/s = ${Math.round((100 * m.ps.speed) / m.speed)} % of its speed in the game${gait}`;
+}
+/** [C162] Its model has just been loaded: weak spot and pose of the new body */
+function nextLoaded() {
+  if (next.type < 0 || next.ready || !view.typeModel[next.type]) return;
+  next.ready = true;
+  const list = useCandidate(sim, view, next.type, next.ref);
+  next.note = `weakSpots ${JSON.stringify(list)}`;
+  setLayout(st.layout);
+}
+
 function buildStress() {
   clearMonsters();
   const def = sim.world.defense;
@@ -201,7 +269,8 @@ function buildStress() {
 function setLayout(name) {
   st.layout = name;
   mark('layout', name);
-  if (name === 'gallery') buildGallery(); else buildStress();
+  if (next.type >= 0) buildNext();   // [C162]
+  else if (name === 'gallery') buildGallery(); else buildStress();
   view?.reset();
   dispatchEvents();
 }
@@ -242,7 +311,7 @@ function respawn(m) {
 function kill(m) {
   m.alive = false;
   m.state = MONSTER_STATE.DYING;
-  m.timer = sim.rules.defense.dyingSeconds;
+  m.timer = view.dyingSec[m.type];   // [C162] = sim.rules.defense.dyingSeconds but for a candidate
   const e = sim.events.push(EV.MONSTER_KILLED, m.slot, m.type, m.tier, m.x, 0, m.z);
   if (e) { e.d = -1; e.u = m.id; e.v = m.boss ? 1 : 0; }
 }
@@ -286,7 +355,7 @@ function tick() {
     if (m.timer > 0) m.timer = Math.max(0, m.timer - dt);
     let walking = false;
     switch (st.anim) {
-      case 'walk': walking = true; break;
+      case 'walk': case 'run': case 'game speed': case 'queue': walking = true; break;
       case 'idle': break;
       case 'attack':
         if (m.state === MONSTER_STATE.WALK) { if (d.t >= DEV.pauseSeconds) startWindup(m, type); }
@@ -303,8 +372,15 @@ function tick() {
       default: break;
     }
     if (!walking) continue;
+    const speed = m.speed * (d.round !== undefined ? nextPace(type) : st.anim === 'run' ? DEV.runSpeed : 1);
+    if (d.round !== undefined) {     // [C162] a candidate: round a circle that starts and ends where it stands
+      d.round += (speed * dt) / Math.max(DEV.nextRadius, DEV.nextRoundSeconds * m.speed);
+      m.yaw = d.yaw0 + d.round;
+      m.x -= Math.sin(m.yaw) * speed * dt; m.z -= Math.cos(m.yaw) * speed * dt;
+      continue;
+    }
     if (st.layout === 'stress') {   // around the building, counter-clockwise; facing the walk direction
-      d.angle += (m.speed * dt) / Math.max(1, d.r);
+      d.angle += (speed * dt) / Math.max(1, d.r);
       const c = sim.core;
       m.x = c.x + Math.cos(d.angle) * d.r;
       m.z = c.z + Math.sin(d.angle) * d.r;
@@ -312,7 +388,7 @@ function tick() {
       m.yaw = Math.atan2(-vx, -vz);   // forward = (-sin yaw, -cos yaw)
     } else {                         // back and forth across its cell, turning at the ends
       const half = DEV.galleryWalkMeters / 2;
-      d.s += d.dir * m.speed * dt;
+      d.s += d.dir * speed * dt;
       if (d.s > half) { d.s = half; d.dir = -1; }
       else if (d.s < -half) { d.s = -half; d.dir = 1; }
       m.yaw = d.dir > 0 ? d.yaw0 : d.yaw0 + Math.PI;
@@ -371,8 +447,10 @@ function frame(now) {
   const dt = st.last ? Math.min(0.25, (now - st.last) / 1000) : 0;
   st.last = now;
   st.acc += dt;
+  nextLoaded();
   while (st.acc >= sim.dt) { tick(); st.acc -= sim.dt; }
   const alpha = st.acc / sim.dt;
+  followNext(alpha);   // [C162]
   controls.update();
   camera.updateMatrixWorld();
   view.update(dt, alpha, camera, false);
@@ -392,6 +470,7 @@ function showInfo() {
       `graphics ${g.effectDensity}   ${st.fps.toFixed(0)} FPS`,
     `building ${Math.round(sim.core.hp)} / ${sim.core.maxHp}${sim.core.alive ? '' : '  DESTROYED'}   anim ${st.anim}`,
     st.galleryText ?? '',
+    ...(next.type >= 0 ? [nextSpeedText()] : []),   // [C162]
   ].join('\n');
 }
 
@@ -404,13 +483,22 @@ async function start() {
   sim = new ArenaSim({ balance: bal, arena, match: resolveMatch(bal, 'defense', { allies: 0 }), rules: ARENA_RULES, seed: DEV.seed });
   if (!sim.monsters) throw new Error('the simulation has no Defense (sim.monsters)');
   effects = new EffectsView(scene, sim, ARENA_FX, effectScale(), rng);
+  if (NEXT_NAME) {   // [C162]
+    next.type = nextType(sim.world.defense.types, NEXT_NAME);
+    if (next.type < 0) throw new Error(`no candidate for type "${NEXT_NAME}" in src/view/assets/monsterShapesNext.js`);
+    const file = shapesWithNext()[sim.world.defense.types[next.type].view.family].model.file;
+    const meta = await load(`../models/monsters/${file}.json`).catch(() => null);
+    next.ref = meta?.weakRef ?? null;
+    next.note = meta ? 'loading the model...' : `MISSING: models/monsters/${file}.glb + .json (block C162, model session): a stand-in is drawn`;
+  }
   buildViews();
 
   addButton('gallery', () => setLayout('gallery'), 'layout', 'gallery');
   addButton('stress 40', () => setLayout('stress'), 'layout', 'stress');
   addSep();
-  for (const a of ['walk', 'idle', 'attack', 'cycle', 'death']) addButton(a, () => setAnim(a), 'anim', a);
+  for (const a of [...(NEXT_NAME ? ['game speed', 'queue'] : []), 'walk', 'run', 'idle', 'attack', 'cycle', 'death']) addButton(a, () => setAnim(a), 'anim', a);
   addButton('hit', hitAll);
+  addButton('weak spots', () => { st.spots = !st.spots; view.showWeakSpots(st.spots); });   // [C162]
   addSep();
   for (const t of ['full', 'reduced', 'minimal']) addButton(t, () => setTier(t), 'tier', t);
   addSep();

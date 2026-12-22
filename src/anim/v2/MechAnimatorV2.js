@@ -168,12 +168,14 @@ export class MechAnimatorV2 {
     for (const side of SIDES) {
       this.arms[side] = { type: null, set: null, mount: null, mountName: null, family: null, recoil: null, iMuzzle: -1,
         muzzleTick: -1, muzzleShot: 0,   // [C139] muzzleWorld: last shot tick seen, socket index
+        barrel: -1,                      // [C181] setBarrel
         variants: [], variant: 0, pose: createArmPose(), fadeFrom: -1, fade: 0, fadePose: createArmPose(),
         prevVariantIn: -1, prevPhase: 0, switchPending: false, sPitch: 0, bPitch: 0, cmdPitch: 0, laser: false, interval: 0, attack: null };
     }
     // [C139] launch sockets of the drawn arm models (muzzleWorld), found once here; the model's arms never change (a new
     // loadout = a new model and animator)
     this.muzzles = { armL: muzzleSockets(model.armL), armR: muzzleSockets(model.armR) };
+    this.legLift = [0, 0];                 // [C181] setLegLift (rig _L, _R)
     this.scrub = { armL: -1, armR: -1 };   // dev / cockpit guards: >= 0 = the side's clip at this time (weight 1)
     this.standOnly = false;                // cockpit guards (AnimArms.layout): stand pose at t 0 + the arm clips only
     this.attackEnabled = true;
@@ -246,7 +248,7 @@ export class MechAnimatorV2 {
       if (arm.family === 'shield' && this.#shieldPrefix() !== R.shieldPrefix && R.melee[this.#shieldPrefix()]) arm.family = this.#shieldPrefix();
       for (const base of R.melee[arm.family] ?? []) {
         const prep = lib.prepare(`${base}_${k}`);
-        if (prep) arm.variants.push({ prep, mark: marksOf(prep) });
+        if (prep) arm.variants.push({ prep, mark: Object.assign(marksOf(prep), R.meleeMarks[arm.family]) });   // [C181] own marks
       }
     } else if (type) {
       arm.mountName = rig?.mount ?? R.mountOfType[type] ?? null;
@@ -369,6 +371,12 @@ export class MechAnimatorV2 {
    */
   setView(ik) { this.ikEnabled = ik !== false; }
 
+  /** [C181] Extra height of the feet for the next update() (stomp; l = rig _L = the model's +x leg, leg set file units) */
+  setLegLift(l, r) { this.legLift[0] = l; this.legLift[1] = r; }
+
+  /** [C181] Muzzle of the next shots of a side (EV.FIRE c of an arm with several barrels); -1 = they take turns by themselves */
+  setBarrel(side, barrel) { this.arms[side].barrel = barrel; }
+
   /**
    * Drawn muzzle of a Crew side (view only, e.g. the start of a drawn shot), world space from the last drawn frame's
    * matrices (the caller keeps the model's matrixWorld current). [C139] = a launch socket of the drawn arm model
@@ -383,7 +391,7 @@ export class MechAnimatorV2 {
     const socks = this.muzzles[side];
     if (socks.length) {
       if (shotTick !== a.muzzleTick) { a.muzzleTick = shotTick; a.muzzleShot = (a.muzzleShot + 1) % socks.length; }
-      out.setFromMatrixPosition(socks[a.muzzleShot % socks.length].matrixWorld);
+      out.setFromMatrixPosition(socks[(a.barrel >= 0 ? a.barrel : a.muzzleShot) % socks.length].matrixWorld);   // [C181] barrel
       return true;
     }
     const i = a.iMuzzle;
@@ -693,6 +701,7 @@ export class MechAnimatorV2 {
       _rigAnkle.applyQuaternion(_qT).add(r.t).applyQuaternion(_qP).add(off);
       _qFootRig.multiply(_qS).multiply(_qF);
       ankleTarget(_ankle, L.ankle, _rigAnkle, r.rest, s, _qFootRig, null, null);
+      _ankle.y += this.legLift[j];   // [C181] stomp
       _hip.copy(L.hip).applyQuaternion(_qP).addScaledVector(off, s);
       solveLeg(_qP, _hip, _ankle, L.t0, L.s0, _qFootRig, _qT, _qS, _qF, iterations);
       this.targets[r.iT]?.quaternion.copy(_qT);

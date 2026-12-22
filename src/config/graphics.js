@@ -76,6 +76,19 @@ export const GRAPHICS = {
     reduced: { farDistance: 110, farEvery: 2, offscreenEvery: 6, farLean: true, legIk: true },
     minimal: { farDistance: 70, farEvery: 3, offscreenEvery: 10, farLean: false, legIk: false },
   },
+  // [C181] Moving nodes of the mech parts and their effects per effectDensity choice (src/view/PartNodes.js, fx/PartFx.js):
+  // distance = m from the camera beyond which a mech's nodes stand still, motions = types of data/partNodes.json that play
+  // (minimal: only the cheap ones; the whip stays, its crack is the blow), heldBall = the plasma ball between the fingers;
+  // caps of the batches: glows (flashes, halos, streaks), balls, drones, links (chain links of all harpoons together, linkM x
+  // linkStretch apart), rings, puffs (stomp dust; 0 = none)
+  partNodes: {
+    full: { distance: 120, motions: ['slide', 'spin', 'hinge', 'glow', 'aim', 'whip', 'hide', 'launch'], heldBall: true,
+      glows: 96, balls: 24, drones: 96, links: 320, linkStretch: 1, rings: 12, puffs: 72 },
+    reduced: { distance: 70, motions: ['slide', 'spin', 'hinge', 'glow', 'aim', 'whip', 'hide', 'launch'], heldBall: true,
+      glows: 48, balls: 16, drones: 48, links: 160, linkStretch: 1.6, rings: 8, puffs: 36 },
+    minimal: { distance: 35, motions: ['slide', 'spin', 'whip', 'hide'], heldBall: false,
+      glows: 24, balls: 12, drones: 24, links: 64, linkStretch: 3, rings: 4, puffs: 0 },
+  },
   // [C88] Weapon effects per effectDensity choice (Graphics.weaponFxTier()): 'glb' = projectiles, muzzle flashes and
   // impacts from the RTS GLB models (src/view/fx/**, limits WEAPON_FX / WEAPON_FX_CLIPS of src/config/weaponFx.js);
   // 'simple' = the boxes and sparks of before (the GLB files are not loaded at all)

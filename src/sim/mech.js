@@ -39,6 +39,7 @@ import { angleDiff, approach, approachAngle, clamp, lerp, wrapAngle } from './ma
 import { pushCircleOutOfCircle, pushCircleOutOfRect } from './collision.js';
 import { EV } from './events.js';
 import { weaponHandler } from './weapons.js';
+import { coolRamp } from './partMechanics.js';   // [C180] ramping beam of a lost arm
 import { checkHeat, addShotHeat } from './heat.js';
 import { stepEnergy, ENERGY_SHARES } from './energy.js';
 import { stepLock, resetLock, LOCK } from './lock.js';
@@ -122,6 +123,9 @@ export function createMech(spawn, index) {
       beamOn: false,       // laser: beam on this tick; beam from (beamS*) to (beam*) for the view
       beamHit: -1,          // laser: body under the beam (accuracy counts once per body)
       beamSX: 0, beamSY: 0, beamSZ: 0, beamX: 0, beamY: 0, beamZ: 0,
+      barrel: 0,            // [C180] double cannon: muzzle of the next shot (0 = a new pair; afterShot)
+      // [C180] ramping beam (weapons.js rampFactor): its target (-1 none), the factor of the next tick, s off the target
+      rampKey: -1, rampMul: 1, rampIdle: 0,
     });
   }
   const m = {
@@ -240,6 +244,22 @@ export function resetArm(a) {
   a.swingHeld = false; a.beamOn = false; a.beamHit = -1;
   a.raise = 0; a.raiseIdle = 0; a.swingTimer = -1; a.raiseShot = false;
   a.meleeVariant = -1;   // [C121]
+  a.barrel = 0; a.rampKey = -1; a.rampMul = 1; a.rampIdle = 0;   // [C180]
+}
+
+/**
+ * [C180] The cooldown after a shot of a weapon with `burst` > 1 (double cannon): the shots of one press follow each other in
+ * burstInterval, the muzzles take turns, and the pause after the last one keeps the mean cadence of fireInterval per shot. The rest
+ * of a started pair fires even if the trigger is released (raiseShot). Every other weapon: fireInterval, as before. Shared by
+ * stepMechWeapons and the client's prediction (call it after raiseShot was cleared).
+ */
+export function afterShot(arm, fireRateFactor) {
+  const w = arm.weapon;
+  if (!(w.burst > 1)) { arm.cooldown += w.fireInterval / fireRateFactor; return; }
+  arm.barrel = (arm.barrel + 1) % w.burst;
+  if (arm.barrel !== 0) { arm.cooldown += w.burstInterval / fireRateFactor; arm.raiseShot = true; } else {
+    arm.cooldown += Math.max(w.burstInterval, w.burst * w.fireInterval - (w.burst - 1) * w.burstInterval) / fireRateFactor;
+  }
 }
 
 /** Zeroes a mech's round statistics */
@@ -374,9 +394,10 @@ export function nextLegYaw(legYaw, turn, legsAlign, torsoYaw, speed, m, turnShar
 /**
  * Leg speed share of a mech: damaged legs x the move energy x the raised shield [C108] (pure, shared with the client
  * prediction; shieldMove is exactly 1 with the shield lowered, so the product is the old one). [C113] x slowMul of a slime
- * hit / pool (exactly 1 without one: the product as before)
+ * hit / pool (exactly 1 without one: the product as before). [C180] x harpoonSlow while a harpoon holds it (1 = none)
  */
-export const legSpeedShare = (p) => p.mobility * p.moveSpeedFactor * p.shieldMove * (p.slowT > 0 ? p.slowMul : 1);
+export const legSpeedShare = (p) => p.mobility * p.moveSpeedFactor * p.shieldMove * (p.slowT > 0 ? p.slowMul : 1)
+  * (p.harpoonSlow ?? 1);
 
 const SHIELD_SNAP = 1e-6;   // [C108] shield raise within this of 1 / 0 counts as fully up / down (float sums of dt)
 
@@ -709,6 +730,8 @@ export function stepMechWeapons(sim, p, cmd, dt) {
     if (!arm.alive) {   // a shot-off laser arm stops its beam, a pending blow is lost
       arm.reloadTimer = 0; arm.swingTimer = -1; arm.raise = 0; arm.raiseShot = false; restartRefill(arm);   // [C54]
       beamOff(sim, p, arm);
+      if (arm.rampKey !== -1) coolRamp(p, arm, dt);   // [C180]
+      arm.barrel = 0;
       continue;
     }
     if (!arm.trigger) arm.dryLatched = false;
@@ -750,12 +773,12 @@ export function stepMechWeapons(sim, p, cmd, dt) {
       const mx = muzzle.x, my = muzzle.y, mz = muzzle.z;
       arm.handler.fire(sim, p, arm, mx, my, mz, aim.x, aim.y, aim.z);
       p.stats.shots++;
-      sim.events.push(EV.FIRE, ai, p.index, 0, mx, my, mz);
+      sim.events.push(EV.FIRE, ai, p.index, arm.barrel, mx, my, mz);   // [C180] c = the muzzle of a double cannon
       arm.firedTick = sim.tick;
       restartRefill(arm);   // [C54] a shot restarts the refill delay
-      arm.cooldown += w.fireInterval / p.fireRateFactor;   // weapons energy: faster cycling
       shots++;
       arm.raiseShot = false;
+      afterShot(arm, p.fireRateFactor);   // weapons energy: faster cycling
       addShotHeat(sim, p, w.heatPerShot);   // [C78] x the Defense cooling upgrade (heat.js, the one place)
       if (w.magazine > 0 && --arm.ammo <= 0) {
         if (w.reloadTime > 0) {

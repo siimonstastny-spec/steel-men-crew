@@ -38,6 +38,13 @@ import { DEG_TO_RAD } from './math.js';
 // [C150] melee assist on VEHICLES by their envelope (low tanks under the mech, Steelfront wave units 0.7x; round 4: only them)
 import { MELEE_ASSIST } from '../config/melee.js';   // plain constants (no three.js), as MELEE_VARIANTS above
 import { mayTarget } from './sides.js';   // campaign sides: no assist onto a protected / neutral / offstage vehicle
+// [C180] mechanics of the new arms: spear thrust, whip sweep over vehicles, ramping beam (functions only: import cycle safe)
+import { coolRamp } from './partMechanics.js';
+import { hitRef, thrustThrough } from './pierce.js';
+import { clearWay } from './bodies.js';
+import { feetOf } from './activeAbilities.js';
+import { damageVehicle } from './vehicles.js';
+import { structureOfBox } from './steelfront.js';
 
 /**
  * [C150] Is a body of plan radius r whose centre lies (dx, dz) off the striker inside a melee blow's reach and cone?
@@ -75,7 +82,12 @@ export const HIT_TYPE = Object.freeze({ single: 0, sweep: 1, sweepWide: 2, sweep
  * Damage factor of melee / laser from the weapons energy only. fireRateFactor = energy x the pilot's fireRate (energy.js), and
  * the pilot's fireRate skill speeds up cadence / reloads only (coordinator, C16), so it is divided out here (x 1 = exact).
  */
-export const energyDamageFactor = (mech, pilot) => (pilot.fireRate === 1 ? mech.fireRateFactor : mech.fireRateFactor / pilot.fireRate);
+export const energyDamageFactor = (mech, pilot) => {
+  const f = pilot.fireRate === 1 ? mech.fireRateFactor : mech.fireRateFactor / pilot.fireRate;
+  return mech.rateBonus > 1 ? f / mech.rateBonus : f;   // [C180] aura / reactor: a blow comes sooner, it is not stronger
+};
+/** [C180] ... a beam has no cadence: the aura / reactor make its damage per second (1 = none) */
+const beamRate = (mech) => (mech.rateBonus > 1 ? mech.rateBonus : 1);
 
 /** Projectile weapons (cannon, autocannon): a ballistic shot with the weapon's spread; [C149] no speed = a hitscan shot */
 function fireProjectile(sim, mech, arm, mx, my, mz, ax, ay, az) {
@@ -137,8 +149,9 @@ function fireShotRay(sim, mech, arm, mx, my, mz, ax, ay, az) {
   const w = arm.weapon;
   let dx = ax - mx, dy = ay - my, dz = az - mz;
   if (w.spread > 0) {   // as sim.fireProjectile: yaw / pitch rolls
-    const yaw = Math.atan2(-dx, -dz) + sim.spreadRoll() * w.spread;
-    const pitch = Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)) + sim.spreadRoll() * w.spread;
+    const spread = w.spread * mech.spreadFactor;   // [C180] aura, damper legs (1 = none)
+    const yaw = Math.atan2(-dx, -dz) + sim.spreadRoll() * spread;
+    const pitch = Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)) + sim.spreadRoll() * spread;
     const cp = Math.cos(pitch);
     dx = -Math.sin(yaw) * cp; dy = Math.sin(pitch); dz = -Math.cos(yaw) * cp;
   } else {
@@ -285,9 +298,17 @@ function stepMelee(sim, mech, arm, trigger, dt) {
     const types = w.variantHitTypes;
     const ht = types && types.length > 0 && arm.meleeVariant >= 0 ? HIT_TYPE[types[arm.meleeVariant % types.length]] ?? 0 : 0;
     const tx0 = hit.x, ty0 = hit.y, tz0 = hit.z, surf = hit.surface, idx = hit.index;
+    const ref = w.thrust ? hitRef(sim, hit) : -1;   // [C180] spear (read before the blow, as above)
+    if (w.armorPierce > 0) sim.armor.pierce = w.armorPierce;   // [C180] drill fist
     if (sim.applyHit(strike.owner, strike.damage, strike.sx, strike.sz, hit, true, true, false, w.damageKind)) {
       const e = sim.events.push(EV.MELEE_HIT, hit.surface, mech.index, damage, hit.x, hit.y, hit.z);
       if (e) e.d = mech.index;
+    }
+    if (w.armorPierce > 0) sim.armor.pierce = 0;
+    if (ref !== -1) {   // [C180] the spear goes on behind the struck body, level, along the strike
+      const sx = ex - muzzle.x, sz = ez - muzzle.z;
+      const sl = Math.sqrt(sx * sx + sz * sz);
+      if (sl > 1e-6) thrustThrough(sim, mech, w, damage, ref, tx0, ty0, tz0, sx / sl, sz / sl);
     }
     if (ht !== HIT_TYPE.single) meleeSpread(sim, mech, w, ht, damage, surf, idx, tx0, ty0, tz0, reachR);
   }
@@ -315,12 +336,25 @@ function meleeSpread(sim, mech, w, ht, damage, surf, idx, hx, hy, hz, reachR) {
   const torsoYaw = mech.legYaw + mech.twist;
   const fx = -Math.sin(torsoYaw), fz = -Math.cos(torsoYaw);
   const base = damage * factor;
+  const feet = feetOf(sim.world.arena, mech);   // [C180] sweepAll: line of sight, height of the vehicles
   const mechs = sim.mechs;
   for (let i = 0; i < mechs.length; i++) {
     const o = mechs[i];
     if (o === mech || (surf === SURFACE.MECH && i === idx) || !o.alive || o.team === mech.team || o.arriving > 0) continue;
     const k = spreadShare(o.x, o.z, mech, hx, hz, fx, fz, cosHalf, slam, narrow, radius, reachR + o.def.bound, S, S.slamEdge);
+    if (k > 0 && w.sweepAll && !clearWay(sim, mech.x, mech.def.aimY + feet, mech.z, o.x, o.def.aimY + feetOf(sim.world.arena, o), o.z)) continue;
     if (k > 0) damageMechSplit(sim, o, base * k, mech.index, mech.x, mech.z, w.damageKind);
+  }
+  const veh = w.sweepAll ? sim.vehicles : null;   // [C180] the long whip reaches vehicles too, and stops at walls
+  if (veh) {
+    const maxUp = feet + MELEE_ASSIST.maxAbove;
+    for (let i = 0; i < veh.list.length; i++) {
+      const v = veh.list[i];
+      if ((surf === SURFACE.VEHICLE && i === idx) || !v.alive || v.offstage || v.team === mech.team || v.y > maxUp) continue;
+      const k = spreadShare(v.x, v.z, mech, hx, hz, fx, fz, cosHalf, slam, narrow, radius, reachR + v.def.radius, S, S.slamEdge);
+      if (!(k > 0) || !clearWay(sim, mech.x, mech.def.aimY + feet, mech.z, v.x, v.y + v.def.aimY, v.z)) continue;
+      damageVehicle(sim, v, 0, base * k, mech.index, w.damageKind, v.x, v.y + v.def.aimY, v.z);
+    }
   }
   const pool = sim.monsters;
   if (pool && pool.team !== mech.team) {
@@ -329,6 +363,7 @@ function meleeSpread(sim, mech, w, ht, damage, surf, idx, hx, hy, hz, reachR) {
       const o = list[i];
       if ((surf === SURFACE.MONSTER && i === idx) || !o.alive) continue;
       const k = spreadShare(o.x, o.z, mech, hx, hz, fx, fz, cosHalf, slam, narrow, radius, reachR + o.radius, S, S.slamEdge);
+      if (k > 0 && w.sweepAll && !clearWay(sim, mech.x, mech.def.aimY + feet, mech.z, o.x, monsterAimY(sim, o), o.z)) continue;   // [C180]
       if (k > 0) damageMonster(sim, i, base * k, mech.index, o.x, monsterAimY(sim, o), o.z);
     }
   }
@@ -347,9 +382,35 @@ function spreadShare(x, z, mech, hx, hz, fx, fz, cosHalf, slam, narrow, radius, 
   return d <= reach ? 1 : 0;
 }
 
+const STRUCTURE_REF = -1e6;   // rampFactor: Steelfront structure s = this - s (no other body reference is that low)
+
+/** [C180] The beam's target as one number (pierce.js hitRef; an enemy Steelfront structure counts too), -1 = just a wall */
+function rampRef(sim, mech, hit) {
+  const ref = hitRef(sim, hit);
+  if (ref !== -1 || hit.surface !== SURFACE.OBSTACLE || !sim.steelfront) return ref;
+  const s = structureOfBox(sim, hit.index);
+  return s >= 0 && sim.steelfront.list[s].team !== mech.team ? STRUCTURE_REF - s : -1;
+}
+
+/**
+ * [C180] Damage factor of a ramping beam this tick (weapon.ramp): 1 on a new target, + perSecond up to max while it stays on it.
+ * A moment beside it (a wall, a gap) keeps the factor until ramp.resetAfter s have passed (coolRamp).
+ */
+function rampFactor(sim, mech, arm, ramp, hit, dt) {
+  const ref = rampRef(sim, mech, hit);
+  if (ref === -1) return 1;
+  if (ref !== arm.rampKey) { arm.rampKey = ref; arm.rampMul = 1; }
+  arm.rampIdle = 0;
+  const f = arm.rampMul;
+  arm.rampMul = Math.min(ramp.max, f + ramp.perSecond * dt);
+  mech.beamRamp[arm.mount.index] = (arm.rampMul - 1) / (ramp.max - 1);
+  return f;
+}
+
 /** Laser: a beam every tick while held, the arm up (C13) and not overheated: instant ray, damage and heat per second */
 function stepLaser(sim, mech, arm, trigger, dt) {
   const w = arm.weapon;
+  if (w.ramp) coolRamp(mech, arm, dt);   // [C180]
   const on = trigger && !mech.overheated && arm.raise >= 1;
   if (!on) overheatDry(sim, mech, arm, trigger);
   if (on || arm.beamOn) {
@@ -378,7 +439,7 @@ function stepLaser(sim, mech, arm, trigger, dt) {
   const fx = sim.monsters ? sim.monsters.fx : null;
   if (fx && fx.flyerCount > 0 && sim.world.defense && sim.world.defense.sigOn) {
     const fp = pilotOf(mech);
-    const fd = w.dps * dt * energyDamageFactor(mech, fp) * fp.damage * attackFactor(mech, w);
+    const fd = w.dps * dt * energyDamageFactor(mech, fp) * fp.damage * attackFactor(mech, w) * beamRate(mech);
     if (struck) { ex = hit.x; ey = hit.y; ez = hit.z; }
     if (laserFlyers(sim, muzzle.x, muzzle.y, muzzle.z, ex, ey, ez, mech.team, mech.index, fd)) {
       arm.beamHit = -1;
@@ -396,9 +457,10 @@ function stepLaser(sim, mech, arm, trigger, dt) {
     const fresh = body !== arm.beamHit;
     arm.beamHit = body;
     const pilot = pilotOf(mech);   // C16: damage skill yes, fireRate skill no
-    let damage = w.dps * dt * energyDamageFactor(mech, pilot) * pilot.damage;
+    let damage = w.dps * dt * energyDamageFactor(mech, pilot) * pilot.damage * beamRate(mech);   // [C180] beamRate
     const bonus = attackFactor(mech, w);   // C83
     if (bonus !== 1) damage *= bonus;
+    if (w.ramp) damage *= rampFactor(sim, mech, arm, w.ramp, hit, dt);   // [C180] melter beam: more and more on one target
     sim.applyHit(mech.index, damage, mech.x, mech.z, hit, fresh, fresh, true, w.damageKind);
   } else {
     arm.beamHit = -1;

@@ -3,7 +3,7 @@
 // owns one (a type with rangedSignature data) and calls: pose() from huntPose (the body's wind-up swell), onEvent(),
 // update() after its own drawing, dispose(). Works the same on the host and on a network client: zones / flyers come from
 // sim.monsters.fx (host: the simulation; client: the snapshot, protocol v28), the monsters' state / attack / yaw from
-// their records, short shows (roar cone, flash) from the MONSTER_FX events.
+// their records, short shows (roar rings, flash) from the MONSTER_FX events.
 //
 // Anim hooks (data monsters.<id>.rangedSignature.anim -> type.rsig.anim): clipOf(m, type) names the clip of the current
 // wind-up / strike (cast / charge / roar / flash); a model family with that clip plays it (C111), else the stand-ins here:
@@ -12,9 +12,11 @@
 //   lob / lava ball    - a ball on a drawn arc (ballArcShare x the throw's length; the simulation needs none: over cover)
 //                        from the throw's start to its warn circle (LeapMarkers draws the circle)
 //   geyser column      - a translucent cylinder of the zone's radius, columnHeight m high, rising and falling over its seconds
-//   swarm flyers       - flat flapping diamonds (smoothed between snapshots on a client)
+//   swarm flyers       - [C163] the model, flying (HunterFlyers.js); flat flapping diamonds until it has arrived
 //   beam               - a thin aim line while charging (narrowing as it nears), then the beam (width x beamWidthShare)
-//   roar               - a translucent shock cone for roarSeconds;   flash - a white ball for flashSeconds
+//   roar               - [C167] rings one after another out of the mouths, widening into the cone of the hit (roarSeconds);
+//                        they stay where the roar was let out (the hit is done at once), also when the monster turns or dies
+//   flash              - a white ball for flashSeconds
 // Every count / size / colour from rules.defense.hunter.view.ranged (src/config/arena.js); round meshes with fewer
 // segments under lowEffectScale effect density; particles x the effect density. No allocation per frame; every mesh /
 // geometry / material freed by dispose(). The cockpit's blinding / ink / sway / status icons are HudDefense + ArenaView.
@@ -25,6 +27,7 @@ import { EV } from '../sim/events.js';
 import { MONSTER_STATE } from '../sim/monsters.js';
 import { RSIG, RZONE, RFX, huntAtk, zoneFlies } from '../sim/monsterSig.js';   // import-free module
 import { getRenderSettings } from '../core/Graphics.js';
+import { HunterFlyers } from './HunterFlyers.js';   // [C163]
 
 const TAU = Math.PI * 2;
 const FLYER_FLAT = 0.3;        // a flyer's body height share of its size (a flat diamond)
@@ -40,6 +43,41 @@ const _e = new THREE.Euler();
 const _c = new THREE.Color();
 const UP = new THREE.Vector3(0, 1, 0);
 
+// [C167] a ring of the roar: geometry = torus of radius 1 and tube 1, so position - normal = the circle in its middle and the
+// real radius and thickness (m) come per instance: aRing = (radius, half thickness, opacity share). Soft edge and a darker
+// rim by how much the surface faces the camera: the same from the front and from the side. Nothing deeper than uFloor.
+const RING_VERT = /* glsl */ `
+attribute vec3 aRing;
+uniform float uFloor;
+varying vec3 vN;
+varying vec3 vV;
+varying float vA;
+void main() {
+  vec4 wp = modelMatrix * instanceMatrix * vec4((position - normal) * aRing.x + normal * aRing.y, 1.0);
+  wp.y = max(wp.y, uFloor);
+  vN = mat3(modelMatrix) * (mat3(instanceMatrix) * normal);
+  vV = cameraPosition - wp.xyz;
+  vA = aRing.z;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+const RING_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform vec3 uEdge;
+uniform float uOpacity;
+uniform float uSoft;
+uniform vec2 uCore;
+varying vec3 vN;
+varying vec3 vV;
+varying float vA;
+void main() {
+  float f = abs(dot(normalize(vN), normalize(vV)));
+  float a = uOpacity * vA * smoothstep(0.0, uSoft, f);
+  if (a < 0.004) discard;
+  gl_FragColor = vec4(mix(uEdge, uColor, smoothstep(uCore.x, uCore.y, f)), a);
+  #include <colorspace_fragment>
+}`;
+const MIN_SOFT = 1e-3;         // smoothstep needs its edges apart
+
 /** Clip hook of a signature kind's wind-up (type.rsig.anim key) */
 const HOOK = new Array(RSIG.GEYSER + 1).fill('cast');
 HOOK[RSIG.ROAR] = 'roar'; HOOK[RSIG.BEAM] = 'charge'; HOOK[RSIG.FLASH] = 'flash';
@@ -49,8 +87,9 @@ export class HunterRangedView {
    * @param {THREE.Scene} scene
    * @param {object} sim  ArenaSim / the network mirror's sim
    * @param {object|null} effects  EffectsView (splat / burst), null = no particles
+   * @param {object|null} view  MonstersView ([C163] the flyers' model is drawn as its monsters; null = diamonds)
    */
-  constructor(scene, sim, effects = null) {
+  constructor(scene, sim, effects = null, view = null) {
     this.scene = scene;
     this.sim = sim;
     this.effects = effects;
@@ -63,16 +102,22 @@ export class HunterRangedView {
     const cap = sim.monsters.list.length;
     this.capacity = cap;
     this.time = 0;
-    // per pool slot: the monster the shows belong to, its roar (start, range) and flash (start, place)
+    // per pool slot: the monster the shows belong to, its roar ([C167] start; the middle of the mouths, yaw, first radius,
+    // flight length, last radius, scale at that moment) and flash (start, place)
     this.id = new Float64Array(cap);
     this.roarT = new Float32Array(cap).fill(-1);
-    this.roarR = new Float32Array(cap);
+    this.roarX = new Float32Array(cap); this.roarY = new Float32Array(cap); this.roarZ = new Float32Array(cap);
+    this.roarYaw = new Float32Array(cap);
+    this.roarR0 = new Float32Array(cap); this.roarR1 = new Float32Array(cap);
+    this.roarLen = new Float32Array(cap);
+    this.roarScale = new Float32Array(cap);
     this.flashT = new Float32Array(cap).fill(-1);
     this.flashX = new Float32Array(cap); this.flashY = new Float32Array(cap); this.flashZ = new Float32Array(cap);
     // per flyer slot: drawn position (smoothed) and its id
     this.flyerId = new Float64Array(nf);
     this.fx = new Float32Array(nf); this.fy = new Float32Array(nf); this.fz = new Float32Array(nf);
-    const seg = (getRenderSettings().effectScale ?? 1) < c.lowEffectScale ? c.lowSegments : c.segments;
+    const weak = (getRenderSettings().effectScale ?? 1) < c.lowEffectScale;
+    const seg = weak ? c.lowSegments : c.segments;
     this.meshes = [];
     this.geos = [];
     this.mats = [];
@@ -96,14 +141,26 @@ export class HunterRangedView {
     // beams / charge lines: the same tube laid along the direction (per monster)
     this.beams = this.instanced(this.tubeGeo, basic(c.beamColor, 1), cap);
     this.charges = this.instanced(this.tubeGeo, basic(c.beamColor, c.chargeOpacity), cap);
-    // roar cones: an open cone 0..1 along +Y (tip at 0)
-    this.coneGeo = this.geo(new THREE.ConeGeometry(1, 1, seg, 1, true).rotateX(Math.PI).translate(0, 0.5, 0));
-    this.roarMat = basic(c.roarColor, c.roarOpacity);
-    this.roarMat.side = THREE.DoubleSide;
-    this.roars = this.instanced(this.coneGeo, this.roarMat, cap);
+    // [C167] roar rings: circles round the Z axis (the monster's forward at yaw 0), size and opacity per instance (RING_VERT)
+    this.rings = Math.max(1, weak ? c.roarLowRings : c.roarRings);
+    this.ringGeo = this.geo(new THREE.TorusGeometry(1, 1, c.roarTubeSegments, weak ? c.roarLowSegments : c.roarSegments));
+    this.ringLook = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, cap * this.rings) * 3), 3);
+    this.ringLook.setUsage(THREE.DynamicDrawUsage);
+    this.ringGeo.setAttribute('aRing', this.ringLook);
+    this.roars = this.instanced(this.ringGeo, this.mat(new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(c.roarColor) }, uEdge: { value: new THREE.Color(c.roarEdgeColor) },
+        uOpacity: { value: c.roarOpacity }, uSoft: { value: Math.max(MIN_SOFT, c.roarSoft) },
+        uCore: { value: new THREE.Vector2(c.roarCore[0], c.roarCore[1]) }, uFloor: { value: -c.roarGroundDepth },
+      },
+      vertexShader: RING_VERT, fragmentShader: RING_FRAG, transparent: true, depthWrite: false,
+    })), cap * this.rings);
     // flash balls (and the lure's blinking while it winds up)
     this.flashMat = basic(c.flashColor, 1);
     this.flashes = this.instanced(this.ballGeo, this.flashMat, cap);
+    // [C163] the swarm flyers as models (a type with the signature 'swarm')
+    this.swarm = view && fx && c.swarm && this.def.types.some((t) => t.rsig?.kind === RSIG.SWARM)
+      ? new HunterFlyers(scene, sim, effects, view) : null;
   }
 
   geo(g) { this.geos.push(g); return g; }
@@ -125,6 +182,7 @@ export class HunterRangedView {
     this.flashT.fill(-1);
     this.flyerId.fill(0);
     for (const mesh of this.meshes) mesh.count = 0;
+    this.swarm?.reset();
   }
 
   /** The ranged signature attack monster m runs now (its wind-up / strike), null = none (off / another attack) */
@@ -166,6 +224,7 @@ export class HunterRangedView {
     if (e.type !== EV.MONSTER_FX) return;
     const k = getRenderSettings().effectScale ?? 1;
     const fx = this.effects;
+    this.swarm?.onEvent(e);   // [C163] a flyer's end: it falls
     switch (e.b) {
       case RFX.ROAR: case RFX.FLASH: {
         const s = e.a;
@@ -173,7 +232,7 @@ export class HunterRangedView {
         const m = this.sim.monsters.list[s];
         if (!m || m.id !== e.u) return;
         this.own(m);
-        if (e.b === RFX.ROAR) { this.roarT[s] = this.time; this.roarR[s] = e.v > 0 ? e.v : m.radius; }
+        if (e.b === RFX.ROAR) this.startRoar(s, m, e);
         else { this.flashT[s] = this.time; this.flashX[s] = e.x; this.flashY[s] = e.y; this.flashZ[s] = e.z; }
         break;
       }
@@ -188,10 +247,56 @@ export class HunterRangedView {
   }
 
   /**
-   * Per frame after MonstersView drew the bodies
-   * @param {number} dt frame seconds; frozen = round over (nothing moves)
+   * [C167] Monster m (slot s) lets out a roar (event ROAR: x, z = its middle, v = the range past its radius): the rings fly
+   * from between its mouths to the end of the hit (monsterRanged.js roar: radius + v ahead, halfArc to the sides)
    */
-  update(dt, alpha, frozen = false) {
+  startRoar(s, m, e) {
+    const c = this.cfg, mouth = c.roarMouth;
+    const type = this.def.types[m.type];
+    const at = type ? this.attackOf(m, type) : null;
+    const half = Math.min((at ? at.rsig.halfArc : type?.rsig?.halfArc) ?? 0, c.roarMaxHalfDeg * (Math.PI / 180));
+    const h = m.height * (this.def.tiers[m.tier]?.size ?? 1);
+    const reach = m.radius + (e.v > 0 ? e.v : m.radius);
+    const ahead = Math.min(mouth.ahead * h, reach);
+    this.roarT[s] = this.time;
+    this.roarX[s] = e.x - Math.sin(m.yaw) * ahead;
+    this.roarY[s] = mouth.up * h;
+    this.roarZ[s] = e.z - Math.cos(m.yaw) * ahead;
+    this.roarYaw[s] = m.yaw;
+    this.roarLen[s] = reach - ahead;
+    this.roarR0[s] = mouth.radius * h;
+    this.roarR1[s] = Math.max(this.roarR0[s], reach * Math.tan(half));
+    this.roarScale[s] = m.scale ?? 1;
+  }
+
+  /** [C167] The rings of the roar in slot s at time t from instance n on; returns the next free instance */
+  drawRoar(s, t, n) {
+    const c = this.cfg;
+    const age = t - this.roarT[s];
+    if (age >= c.roarSeconds) { this.roarT[s] = -1; return n; }
+    const flight = c.roarSeconds * (1 - c.roarSpread);
+    const gap = this.rings > 1 ? (c.roarSeconds * c.roarSpread) / (this.rings - 1) : 0;
+    const sin = Math.sin(this.roarYaw[s]), cos = Math.cos(this.roarYaw[s]);
+    _m.makeRotationY(this.roarYaw[s]);
+    for (let i = 0; i < this.rings; i++) {
+      const k = (age - i * gap) / flight;
+      if (k < 0 || k >= 1) continue;   // not out yet / gone
+      const go = 1 - Math.pow(1 - k, c.roarEase);
+      const d = this.roarLen[s] * go;
+      _m.setPosition(this.roarX[s] - sin * d, this.roarY[s], this.roarZ[s] - cos * d);
+      this.roars.setMatrixAt(n, _m);
+      const show = clamp(k / c.roarFadeIn, 0, 1) * clamp((1 - k) / (1 - c.roarFadeFrom), 0, 1);
+      this.ringLook.setXYZ(n, lerp(this.roarR0[s], this.roarR1[s], go), lerp(c.roarTube[0], c.roarTube[1], go) * this.roarScale[s], show);
+      n++;
+    }
+    return n;
+  }
+
+  /**
+   * Per frame after MonstersView drew the bodies
+   * @param {number} dt frame seconds; frozen = round over (nothing moves); camera = for the flyers' LOD (null = none)
+   */
+  update(dt, alpha, frozen = false, camera = null) {
     const c = this.cfg;
     if (!frozen) this.time += dt;
     const t = this.time;
@@ -234,7 +339,8 @@ export class HunterRangedView {
         }
       }
     }
-    if (fx && fx.flyerCount > 0) {
+    this.swarm?.update(dt, alpha, camera, frozen);   // [C163]
+    if (fx && fx.flyerCount > 0 && !this.swarm?.ready) {
       const fs = fx.flyers;
       const follow = frozen ? 0 : 1 - Math.exp(-FLYER_SMOOTH * dt);
       for (let i = 0; i < fs.length; i++) {
@@ -252,12 +358,13 @@ export class HunterRangedView {
         this.flyers.setMatrixAt(nf++, _m);
       }
     }
-    // per monster: beams / charge lines, roar cones, flashes and the lure's blink
+    // per monster: roar rings, beams / charge lines, flashes and the lure's blink
     let nbm = 0, nch = 0, nr = 0, nfl = 0;
     const list = sim.monsters.list;
     const types = this.def.types;
     for (let i = 0; i < list.length; i++) {
       const m = list[i];
+      if (this.roarT[i] >= 0) nr = this.drawRoar(i, t, nr);   // [C167] also when it has died since
       if (!m.active || !m.alive) continue;
       const type = types[m.type];
       if (!type?.rsig) continue;
@@ -283,21 +390,6 @@ export class HunterRangedView {
         nfl = this.ball(nfl, m.x - Math.sin(m.yaw) * m.radius, hy, m.z - Math.cos(m.yaw) * m.radius,
           c.flashSize * (m.scale ?? 1) * LURE_GLOW_SHARE * (0.5 + 0.5 * b * k));
       }
-      if (this.roarT[i] >= 0) {
-        const age = t - this.roarT[i];
-        if (age > c.roarSeconds) this.roarT[i] = -1;
-        else {
-          const k = c.roarSeconds > 0 ? age / c.roarSeconds : 1;
-          const len = m.radius + this.roarR[i] * k;
-          const rad = len * Math.tan(at?.rsig ? at.rsig.halfArc : type.rsig.halfArc);
-          _d.set(-Math.sin(m.yaw), 0, -Math.cos(m.yaw));
-          _q.setFromUnitVectors(UP, _d);
-          _v.set(m.x, hy, m.z);
-          _s.set(rad, len, rad);
-          _m.compose(_v, _q, _s);
-          this.roars.setMatrixAt(nr++, _m);
-        }
-      }
       if (this.flashT[i] >= 0) {
         const age = t - this.flashT[i];
         if (age > c.flashSeconds) this.flashT[i] = -1;
@@ -308,7 +400,7 @@ export class HunterRangedView {
     this.flush(this.slime, ns); this.flush(this.lava, nl); this.flush(this.balls, nb); this.flush(this.columns, nc);
     this.flush(this.flyers, nf); this.flush(this.beams, nbm); this.flush(this.charges, nch);
     this.flush(this.roars, nr); this.flush(this.flashes, nfl);
-    this.roarMat.opacity = c.roarOpacity;
+    if (nr > 0) this.ringLook.needsUpdate = true;
   }
 
   /** A beam / charge line (instance n of mesh) from monster m's head along yaw, length L, radius w; returns n + 1 */
@@ -341,6 +433,8 @@ export class HunterRangedView {
   }
 
   dispose() {
+    this.swarm?.dispose();   // [C163]
+    this.swarm = null;
     for (const mesh of this.meshes) { this.scene.remove(mesh); mesh.dispose(); }
     this.meshes.length = 0;
     for (const g of this.geos) g.dispose();

@@ -8,6 +8,7 @@ import { isMonsterRef, monsterIdOf, monsterSlot, monsterAimY, isVehicleRef, vehi
 import { hiddenFrom } from './activeAbilities.js';   // [C86] a cloaked target is not homed on
 import { proximityBurst } from './aircraft.js';   // [C97] splash shots burst near an enemy aircraft (flak)
 import { EV } from './events.js';   // [C123] SHOT_SPENT
+import { stepPass, PASS, PASS_HITS_MAX } from './pierce.js';   // [C180] a plasma ball flies through enemies
 
 const EPS = 1e-6;
 const SLERP_MIN_SIN = 1e-3;   // below this sin(angle) (target ~straight behind) the missile turns about a fixed normal axis
@@ -100,6 +101,10 @@ export class ProjectilePool {
         // [C113] a Monster Hunter ranged signature's effect (RSIG of monsterSig.js, 0 = none: monsterRanged.js
         // rangedProjectileHit) and its monster (slot, id, type, body scale); set by monsterRanged.js after spawn
         rfx: 0, rfxSlot: -1, rfxId: 0, rfxType: 0, rfxScale: 1,
+        // [C180] style = PROJ_STYLE (look only; on the wire); pass = weapon.pass of a plasma ball that flies through enemies
+        // (pierce.js stepPass: refs of the bodies hit so far, how many took damage); shred / pierce = weapon.armorShred /
+        // armorPierce of its hit (armorMods.js)
+        style: 0, pass: null, hitCount: 0, passHits: 0, hitRefs: null, shred: null, pierce: 0,
       };
     }
     this.count = 0;
@@ -112,6 +117,16 @@ export class ProjectilePool {
   }
 
   clear() { this.count = 0; }
+
+  /** [C180] Projectile p gets the special effects of weapon w (its style, flight through enemies, armour effects) */
+  mark(p, w) {
+    p.style = w.style ?? 0;
+    p.shred = w.armorShred ?? null;
+    p.pierce = w.armorPierce ?? 0;
+    if (!w.pass) return;
+    p.pass = w.pass;
+    if (!p.hitRefs) p.hitRefs = new Float64Array(PASS_HITS_MAX);   // once per pool record that ever carries a ball
+  }
 
   /**
    * Spawns a projectile at (x, y, z) with velocity (vx, vy, vz); returns it or null when the pool is full.
@@ -131,6 +146,7 @@ export class ProjectilePool {
     p.air = false;                        // block C97
     p.fx = null; p.fxId = 0;              // block C88 (visual only)
     p.rfx = 0; p.rfxSlot = -1; p.rfxId = 0; p.rfxType = 0; p.rfxScale = 1;   // [C113]
+    p.style = 0; p.pass = null; p.hitCount = 0; p.passHits = 0; p.shred = null; p.pierce = 0;   // [C180]
     p.id = this.nextId++;
     return p;
   }
@@ -159,6 +175,19 @@ export class ProjectilePool {
       const nx = p.x + p.vx * dt;
       const ny = p.y + p.vy * dt;
       const nz = p.z + p.vz * dt;
+      if (p.pass) {   // [C180] a plasma ball: through the enemies, up to a wall / its range (swarm flyers do not stop it)
+        const flyers = sim.monsters ? sim.monsters.fx : null;
+        if (flyers && flyers.flyerCount > 0 && flyers.hitFlyer) flyers.hitFlyer(sim, p, nx, ny, nz);
+        const r = stepPass(sim, p, nx, ny, nz, hit);
+        if (r === PASS.TURNED) { i++; continue; }
+        if (r === PASS.FLY) {
+          p.x = nx; p.y = ny; p.z = nz;
+          p.life -= dt;
+          if (p.life > 0) { i++; continue; }
+        }
+        this.remove(i);   // its light goes out at the end of the range (no SHOT_SPENT: a ball does not fall)
+        continue;
+      }
       // ahead (C61): a head inside a monster's box beyond this tick's end still counts (no lost head shot per tick)
       const struck = castSegment(sim, p.x, p.y, p.z, nx, ny, nz, p.team, hit, true);
       // [C113] Monster Hunter swarm flyers in the way (before what it struck): they take the shot (monsterRanged.js

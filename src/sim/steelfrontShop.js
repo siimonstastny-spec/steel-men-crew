@@ -82,8 +82,16 @@ const ITEM_MASK = (1 << ITEM_SHIFT) - 1;
 const ticksOf = (sim, s) => Math.max(0, Math.round(s * sim.hz));
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
 
-/** [C130] Sustained DPS of a prepared weapon: its burst (dps, else damage / fireInterval) over a magazine + reload */
+/**
+ * [C130] Sustained DPS of a prepared weapon: its burst (dps, else damage / fireInterval) over a magazine + reload; [C180] x
+ * the strength of its special mechanic (weapon.mechanicShare, src/loadout/catalog.js; 1 = none)
+ */
 export function sustainedDps(w) {
+  const dps = plainDps(w);
+  return w?.mechanicShare > 1 ? dps * w.mechanicShare : dps;
+}
+
+function plainDps(w) {
   if (!w) return 0;
   const burst = w.dps > 0 ? w.dps : (w.fireInterval > 0 ? w.damage / w.fireInterval : 0);
   if (!(w.magazine > 0) || !(w.reloadTime > 0) || !(w.fireInterval > 0) || w.dps > 0) return burst;

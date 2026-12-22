@@ -20,6 +20,9 @@ import { makeLoadout } from '../src/loadout/loadout.js';
 import { buildBalancePatch, mergeBalancePatch } from '../src/loadout/convert.js';
 import { CONTROL, EventHistory, createPacketWriter, createSnapshot, decodeSnapshot, encodeSnapshot, PacketReader }
   from '../src/net/protocol.js';
+import { isSlotShot, slotWeaponName } from '../src/view/slotShot.js';   // [C168]
+import { LANGUAGES } from '../src/i18n/i18n.js';                         // [C168]
+import { ShotOrigins } from '../src/net/shotOrigin.js';                  // [C168]
 
 const out = document.getElementById('out');
 const lines = [];
@@ -129,6 +132,108 @@ function fireChecks() {
   check(auxNeedsAmmo(p), 'service: needs ammo');
   refillAux(p);
   check(p.aux[0].ammo === w.ammo && !auxNeedsAmmo(p), 'service refill: full again');
+}
+
+/**
+ * [C168] The view tells a torso shot from an arm shot (EffectsView moves only arm shots to the arm's barrel; the flak came
+ * from under the cockpit) and the HUD names the weapon.
+ */
+function slotViewChecks() {
+  section('View: slot shots and names (C168)');
+  const sim = duel(balanceWith({ a: { torso: 'Flak.torso', armR: 'GunIonPulse.arm' }, z: {} }), ['a', 'z']);
+  const p = sim.player;
+  const w = auxWeaponOf(p, AUX_SLOT.TORSO);
+  const cmd = createCommand();
+  check(untilReady(sim, cmd, 0), 'flak READY');
+  cmd.ability1 = true;
+  sim.step(cmd);
+  const pool = sim.projectiles;
+  let flak = null;
+  for (let i = 0; i < pool.count; i++) if (pool.list[i].owner === p.index && pool.list[i].fx === w) flak = pool.list[i];
+  check(!!flak && isSlotShot(flak, p), 'a flak shot is a slot shot', `${pool.count} projectiles`);
+  const armW = p.arms.find((a) => a.weapon)?.weapon;
+  const arm = pool.spawn(p.x, 8, p.z, 0, 0, -50, 1, p.team, p.index, 0, w.kind);
+  arm.fx = armW; arm.fxId = arm.id;
+  check(!!armW && !isSlotShot(arm, p), 'an arm shot of the same kind is not');
+  // a shot without p.fx (arm missiles): the owner's weapons decide
+  const bare = { fx: null, fxId: 0, id: 1, kind: w.kind };
+  const mech = (armKind) => ({ def: { aux: [w, null] }, arms: [{ weapon: { kind: armKind } }] });
+  check(isSlotShot(bare, mech(w.kind + 1)), 'no p.fx: a kind only the slot weapon has = slot shot');
+  check(!isSlotShot(bare, mech(w.kind)), 'no p.fx: a kind an arm has too = arm shot');
+  for (const [lang, table] of Object.entries(LANGUAGES)) {
+    const t = (key) => table[key] ?? key;
+    check(slotWeaponName(t, w, 'arena.aux.kind.shot') === table['arena.aux.weapon.flak'] && !!table['arena.aux.weapon.flak'],
+      `${lang}: the flak has its own name`, slotWeaponName(t, w, 'arena.aux.kind.shot'));
+    check(slotWeaponName(t, { rtsId: 'howitzer' }, 'arena.aux.kind.shell') === table['arena.aux.kind.shell'],
+      `${lang}: a weapon without one keeps its kind`);
+  }
+}
+
+/**
+ * [C168] A network client works out where a shot came from and which weapon fired it (src/net/shotOrigin.js; the snapshot
+ * has neither). The host fires the flak and a cannon arm (one projectile kind) while it turns and aims up, far from the
+ * map's middle; the client sees the pool every ORIGIN_TEST.every ticks, rounded like the wire, in changing order.
+ */
+const ORIGIN_TEST = Object.freeze({ ticks: 1200, every: 4, eps: 0.7, x: -50, z: 60, aimYaw: 0.6, aimPitch: 0.4 });
+function shotOriginChecks() {
+  section('Network client: where a shot came from (C168)');
+  const T = ORIGIN_TEST;
+  const b = balanceWith({ a: { torso: 'Flak.torso', armR: 'CannonTank.arm' }, z: {} });
+  const host = duel(b, ['a', 'z']);
+  const client = duel(b, ['a', 'z']);
+  const me = host.player;
+  const slotW = auxWeaponOf(me, AUX_SLOT.TORSO);
+  const armW = me.arms.find((a) => a.weapon?.kind === slotW.kind && a.mount.muzzle.x > 0)?.weapon;
+  check(!!armW, 'the test mech has an arm weapon of the flak\'s kind');
+  const cmd = createCommand();
+  untilReady(host, cmd, 0);
+  place(me, T.x, T.z, 0);
+  cmd.ability1 = true; cmd.fireRight = true; cmd.aimYaw = T.aimYaw; cmd.aimPitch = T.aimPitch;
+  const origins = new ShotOrigins(client);
+  const from = host.projectiles, to = client.projectiles;
+  const round = (v, k) => Math.trunc(v * k) / k;
+  const seen = new Set();
+  let flak = 0, cannon = 0, worst = 0, wrong = 0, moved = 0;
+  const first = new Map();
+  for (let i = 0; i < T.ticks; i++) {
+    host.step(cmd);
+    if (i % T.every) continue;
+    origins.keep();
+    const n = from.count;
+    for (let k = 0; k < n; k++) {
+      const h = from.list[(i / T.every) % 2 ? n - 1 - k : k], p = to.list[k];
+      p.id = h.id; p.kind = h.kind; p.owner = h.owner; p.team = h.team;
+      p.x = round(h.x, NET_QUANT.projPosScale); p.y = round(h.y, NET_QUANT.projPosScale); p.z = round(h.z, NET_QUANT.projPosScale);
+      p.vx = round(h.vx, NET_QUANT.projVelScale); p.vy = round(h.vy, NET_QUANT.projVelScale); p.vz = round(h.vz, NET_QUANT.projVelScale);
+      origins.apply(p, k, h.owner >= 0 ? host.mechs[h.owner] : null);
+      if (h.owner !== me.index) continue;
+      worst = Math.max(worst, Math.hypot(p.sx - h.sx, p.sz - h.sz));
+      if (isSlotShot(p, client.player) !== isSlotShot(h, me) || p.fx?.id !== h.fx?.id || p.fxId !== p.id) wrong++;
+      if (seen.has(h.id)) { if (first.get(h.id) !== p.sx) moved++; continue; }
+      seen.add(h.id); first.set(h.id, p.sx);
+      if (h.fx === slotW) flak++; else cannon++;
+    }
+    to.count = n;
+  }
+  check(flak > 0 && cannon > 0, 'both weapons fired', `${flak} flak, ${cannon} cannon`);
+  check(wrong === 0, 'the client knows the weapon of every shot', `${wrong} wrong`);
+  check(worst <= T.eps, 'the client knows where it was fired from', `worst ${worst.toFixed(2)} m`);
+  check(moved === 0, 'the place stays the same while the shot flies', `${moved} changes`);
+  // a shot sent back by a deflector keeps its weapon and starts at the middle of the mech that sent it back
+  const p = to.list[0], other = host.mechs[1];
+  to.count = 1;
+  Object.assign(p, { id: 60001, kind: slotW.kind, owner: me.index, x: me.x, y: 8, z: me.z - 10, vx: 0, vy: 0, vz: -50 });
+  p.fx = slotW; p.fxId = p.id; p.sx = me.x; p.sz = me.z;
+  origins.keep();
+  p.owner = other.index; p.vz = 50;
+  origins.apply(p, 0, other);
+  check(p.sx === other.x && p.sz === other.z && p.fx === slotW, 'a deflected shot starts at the deflecting mech');
+  // a turret shot (no mech): from where it was first seen
+  to.count = 0;
+  origins.keep();
+  Object.assign(p, { id: 60002, owner: -1, x: 12, y: 5, z: -7 });
+  origins.apply(p, 0, null);
+  check(p.sx === 12 && p.sz === -7 && p.fx === null, 'a turret shot: from where it was first seen');
 }
 
 function stopChecks() {
@@ -312,8 +417,8 @@ async function main() {
   balance = bal;
   duelArena = arena;
   catalog = buildCatalog({ stats, loadout: loadoutData, balance, models });
-  const steps = [catalogChecks, fireChecks, stopChecks, stunChecks, botChecks, codecChecks, determinismChecks, netChecks,
-    scanChecks];
+  const steps = [catalogChecks, fireChecks, slotViewChecks, shotOriginChecks, stopChecks, stunChecks, botChecks, codecChecks,
+    determinismChecks, netChecks, scanChecks];
   for (const step of steps) {
     try { await step(); } catch (err) { check(false, `${step.name} threw`, String(err?.stack ?? err)); }
   }

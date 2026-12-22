@@ -32,7 +32,7 @@ import { SIG, SIG_END, HUNT_HOOK_HEAD2, forceHuntSignatures } from '../src/sim/m
 import { RSIG, RZONE, RFX, RSTATUS, huntAtk } from '../src/sim/monsterSig.js';   // [C113] ranged signatures
 import { yawOf } from '../src/sim/math.js';                                     // [C113]
 import { WEAPON_KIND } from '../src/sim/world.js';                               // [C113] the test shot at a flyer
-import { HUNT_ATTACK } from '../src/sim/defenseWorld.js';   // [C107]
+import { HUNT_ATTACK, ARRIVAL } from '../src/sim/defenseWorld.js';   // [C107] [C166] ARRIVAL: the burrowing arrival
 import { weakSpotCenter } from '../src/sim/raycast.js';     // [C109 QA] head over the held mech
 import { DEFENSE_PHASE, startHuntWave, huntType, huntTier, respawnWaitsForBreak, huntWaveType, huntScale, huntLeapScale }
   from '../src/sim/defense.js';   // [C115] huntWaveType, huntScale, huntLeapScale
@@ -46,6 +46,8 @@ import { DefenseBrain } from '../src/ai/DefenseBrain.js';   // [C110] "before": 
 import { HunterBrain } from '../src/ai/HunterBrain.js';     // [C110]
 import { createOnFoot, startOnFoot, stepOnFoot } from '../src/sim/onFoot.js';   // [C110] pedestrian on the isle
 import { prepareWater, deepRadiusAt, shoreRadiusAt, islandRayLimit } from '../src/sim/barriers.js';   // [C134] the irregular deep edge
+import { insideWater, inDeepWater } from '../src/sim/barriers.js';    // [C166] the arrival never in the water
+import { landsSoftly } from '../src/sim/activeAbilities.js';          // [C166] who takes no landing damage
 import { huntPace, huntRewardMul, huntKilled } from '../src/sim/defense.js';             // [C134]
 import { UPGRADE_REPAIR_OP, fullRepairNeeded, fullRepairCost } from '../src/sim/upgrades.js';   // [C134] full repair
 import cs from '../src/i18n/cs.js';   // [C134] texts without a wave number
@@ -95,7 +97,8 @@ const HUNT_SIGS_ENABLED = Object.freeze({
   lurer: Object.freeze({ ranged: true, signature: false }),      // flash
   burrower: Object.freeze({ ranged: true, signature: true }),    // lava + burrow
   abyssal: Object.freeze({ ranged: true, signature: true }),     // geyser + dive
-  // [C158] 2026-12-20, the types with new models (docs/notes/away-decisions-2026-12-19-hunter.md no. 4); the Hive waits for its own
+  // [C158] 2026-12-20, the types with new models (docs/notes/away-decisions-2026-12-19-hunter.md no. 4)
+  hive: Object.freeze({ ranged: true, signature: false }),       // [C163] swarm, on since 2026-12-20
   twinmaw: Object.freeze({ ranged: true, signature: true }),     // roar + twinHeads
   cragback: Object.freeze({ ranged: true, signature: true }),    // lob + roll
   beakmaw: Object.freeze({ ranged: true, signature: true }),     // ink + pull
@@ -344,6 +347,8 @@ function huntOne(data, typeId, seed, { allies = 0, balance = null, patch = null 
 
 /** Ends the rise, no attack / dodge until the check says so: walking, no think pending */
 function settle(m) {
+  // [C166] a burrowing arrival (data arrival "burrow") starts its dig at spawn: the checks start from a monster at rest
+  if (m.sig !== SIG.NONE) { m.sig = SIG.NONE; m.sigT = 0; m.sigTarget = -1; m.sigArrive = false; }
   m.state = MONSTER_STATE.WALK; m.y = 0; m.timer = 0; m.atk = -1;
   m.thinkTimer = C107_NEVER; m.dodgeT = 0; m.dodgeCool = C107_NEVER; m.dodgeWant = false;
 }
@@ -1023,7 +1028,7 @@ const C115_EDGE_IN = 0.1;              // m inside ...
 const C115_EDGE_OUT = 0.3;             // ... / outside an attack's scaled window
 const C115_HEAVY = 'cragback';         // [C115 QA] a heavy type (collide does not push it off the mechs)
 const C115_TWO_CYCLES = 6;             // [C115 review] cycles of the two-type bag check
-const C115_DEFENSE_HASH = 1905472976;  // C157: weak spots on the moving body (was 2923745771; docs/notes/c157-weak-spots-pose.md). C121: stateHash + meleeVariant (was 3472911895; same with / without meleeSweep, verify-c121.md). docs/notes/verify-c109.md: 'C109 Defense hash' (seed c109-defense, 90 s) before C115
+const C115_DEFENSE_HASH = 2835070726;   // C162: the new Defense monsters, weak spots and dying time (was 215903675; docs/notes/c162-game.md). C169: Defense monsters overtake and use lanes (was 1905472976; docs/notes/c169-defense-path.md). C157: weak spots on the moving body (was 2923745771; docs/notes/c157-weak-spots-pose.md). C121: stateHash + meleeVariant (was 3472911895; same with / without meleeSweep, verify-c121.md). docs/notes/verify-c109.md: 'C109 Defense hash' (seed c109-defense, 90 s) before C115
 
 /** [C115] The types of waves 1 .. cycles x n of simulation s (huntWaveType; own = through the sim's cached bag) */
 function bagWaves(s, cycles, own = false) {
@@ -1178,7 +1183,9 @@ async function hunterRandomChecks({ check, log, data }) {
       && Math.abs(m.maxHp / hp - 1) < C115_REL_TOL && Math.abs(got / bite - 1) < C115_REL_TOL
       && Math.abs(m.scale - huntScale(def, m.type, w)) < C115_TOL && s.defense.hunt.scale === m.scale
       && Math.abs(m.leapScale - huntLeapScale(def, m.scale)) < C115_TOL
-      && Math.abs(m.y + def.hunter.emergeDepth * m.height) < C115_TOL;   // rises from its own depth
+      && (t.arrival === ARRIVAL.BURROW && def.sigOn
+        ? m.sig === SIG.BURROW_DIG && m.y === 0                          // [C166] digs in at once, comes up among the mechs
+        : Math.abs(m.y + def.hunter.emergeDepth * m.height) < C115_TOL); // rises from its own depth
     if (!ok) badWaves.push(w);
     rows.push(`w${w} ${t.id} ${(m.height / mechH).toFixed(2)}x mech HP ${Math.round(m.maxHp)} bite ${got.toFixed(1)}`);
   }
@@ -1555,8 +1562,8 @@ async function hunterRulesChecks({ check, log, data }) {
 // ------------------------------------------------------------------------------------------------ [C110] bots
 // docs/notes/verify-c107.md: Defense, seed c107-defense, 90 s, 3 allies; C117: re-measured after the weakSpots of the
 // 8 Defense monsters were recomputed on the clean heads (docs/notes/verify-c117.md; before C117 3161451493)
-const C110_DEFENSE_HASH_C107 = 2697638473;   // C157: weak spots on the moving body (was 3440812354). C121: stateHash + meleeVariant (was 126628576)
-const C110_DEFENSE_HASH_C109 = 1905472976;   // C157: weak spots on the moving body (was 2923745771). C121: stateHash + meleeVariant (was 3472911895). docs/notes/verify-c109.md: Defense, seed c109-defense, 90 s, 3 allies
+const C110_DEFENSE_HASH_C107 = 3231867330;   // C162: the new Defense monsters (was 1641403825; docs/notes/c162-game.md). C169: Defense monsters overtake and use lanes (was 2697638473; docs/notes/c169-defense-path.md). C157: weak spots on the moving body (was 3440812354). C121: stateHash + meleeVariant (was 126628576)
+const C110_DEFENSE_HASH_C109 = 2835070726;    // C162: as above (was 215903675). C169: as above (was 1905472976). C157: weak spots on the moving body (was 2923745771). C121: stateHash + meleeVariant (was 3472911895). docs/notes/verify-c109.md: Defense, seed c109-defense, 90 s, 3 allies
 const C110_NEVER = 1e6;
 const C110_TOL = 1e-6;
 const C110_SMALL = Object.freeze({ type: 'leaper', wave: 1 });       // the smallest monster (≈ 1.2 x mech)
@@ -1910,6 +1917,44 @@ const C112_CRASH_MECH = Object.freeze({ x: 0, z: 5 });     // hunter_test: the t
 const C112_CRASH_MON = Object.freeze({ x: 0, z: -60 });    // ... the mech and the rolling monster
 const C112_BURROW_GAP = 40;              // burrower window 15..120
 const C112_ESCAPE = 40;                  // m the mech is moved out of a warn circle
+// [C166] the burrower's throw and its arrival among the mechs
+const C166_MAX_TICKS = 30 * 20;          // dig + under + warn + surface + the flight
+const C166_TOP_SHARE = 0.8;              // the throw at the warn circle's centre reaches at least this x launchHeight
+const C166_TOP_OVER = 0.5;               // m: and at most launchHeight + this
+const C166_TIME_TOL = 0.5;               // s over arrivalSeconds for the arrival to come up
+const C166_CLEAR = 20;                   // m of land without an obstacle round a test spot
+const C166_SPOT_STEP = 4;                // m between the rings of the search for a free spot
+const C166_SPOT_RINGS = 30;
+const C166_SPOT_ONE = Object.freeze({ x: 40, z: 30 });    // isle: one mech alone (the search starts here)
+const C166_SPOT_GROUP = Object.freeze({ x: -40, z: -20 }); // isle: three mechs together
+const C166_SPOT_FAR = Object.freeze({ x: 50, z: -60 });    // isle: the fourth mech, far from the three
+const C166_GROUP = Object.freeze([[-6, 0], [6, 0], [0, 6]]);
+const C166_AFTER = 30 * 3;               // ticks after the surfacing for the thrown mechs to land
+
+/** [C166] The circle (x, z, r) overlaps an obstacle box by more than tol (the passable rubble aside) */
+function inObstacle(arena, x, z, r, tol = 0.05) {
+  for (const b of arena.obstacles) {
+    if (b.pass) continue;
+    const cx = Math.max(b.minX, Math.min(x, b.maxX)), cz = Math.max(b.minZ, Math.min(z, b.maxZ));
+    if (Math.hypot(x - cx, z - cz) < r - tol) return true;
+  }
+  return false;
+}
+
+/** [C166] A spot on the land near (x0, z0) with `clear` m to the coast and to every obstacle; null = none found */
+function freeSpot(arena, x0, z0, clear) {
+  for (let k = 0; k <= C166_SPOT_RINGS; k++) {
+    const n = k === 0 ? 1 : 8 * k;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const x = x0 + Math.cos(a) * k * C166_SPOT_STEP, z = z0 + Math.sin(a) * k * C166_SPOT_STEP;
+      const w = arena.water;
+      if (w && (insideWater(arena, x, z) || Math.hypot(x, z) > shoreRadiusAt(w, x, z) - clear)) continue;
+      if (!inObstacle(arena, x, z, clear)) return { x, z };
+    }
+  }
+  return null;
+}
 const C112_PULL_GAP = 25;                // beakmaw window 10..45
 const C112_SIDESTEP = 15;                // m: the mech steps aside from the tentacles' aim
 const C112_BREAK_SHARE = 0.04;           // share of maxHp dealt while dragging (breakShare 0.03)
@@ -2120,6 +2165,97 @@ export async function hunterSignatureChecks({ check, log, balance, rules }) {
       escape ? 'C112: burrow - a mech that steps out of the warn circle is missed'
         : 'C112: burrow - untouchable underground, the warn circle at the mech, the burst hits it',
       `warn ${warnD.toFixed(2)} m from the mech, lost ${(hp0 - hpOf(o)).toFixed(1)}`);
+  }
+  // [C166] LAUNCH: the burst throws the mech up (launchHeight at the warn circle's centre) and away; on landing it takes
+  // landDamage, unless it has hover legs or a jetpack (owning one is enough); it never ends in an obstacle
+  {
+    const launch = (kind) => {
+      const { s, m, o } = sigOne(data, 'burrower', `c166-launch-${kind}`);
+      const g = s.world.defense.types[m.type].sig;
+      const ab = o.def.abilities ?? {};
+      const other = (ab.other ?? []).filter((a) => !g.softLanding.abilities.includes(a.type));
+      o.def = { ...o.def, hover: kind === 'hover',
+        abilities: { ...ab, other: kind === 'jet' ? [...other, { type: 'flight', slot: 'torso' }] : other } };
+      besides(s, m, o, C112_BURROW_GAP);
+      m.thinkTimer = 0;
+      let hit = -1, top = 0, flew = false, landed = false;
+      for (let i = 0; i < C166_MAX_TICKS; i++) {
+        s.step(null);
+        if (hit < 0 && evCopies(s).some((e) => e.type === EV.MONSTER_ATTACK && e.a === m.slot && e.b === 0)) hit = hpOf(o);
+        if (o.alt > top) top = o.alt;
+        if (o.alt > 0) flew = true;
+        if (flew && o.alt === 0 && o.vy === 0) { landed = true; break; }
+      }
+      const arena = s.world.arena;
+      return { kind, g, landed, top, lost: hit >= 0 ? hit - hpOf(o) : -1, soft: landsSoftly(o, g.softLanding),
+        clear: !inObstacle(arena, o.x, o.z, mechR) && Math.abs(o.x) <= arena.half && Math.abs(o.z) <= arena.half };
+    };
+    const runs = ['legs', 'hover', 'jet'].map(launch);
+    const g = runs[0].g;
+    const ok = runs.every((r) => r.landed && r.clear && r.top >= g.launchHeight * C166_TOP_SHARE && r.top <= g.launchHeight + C166_TOP_OVER
+      && (r.kind === 'legs' ? !r.soft && r.lost > 0 : r.soft && r.lost === 0));
+    check(ok, 'C166: burrow launch - the burst throws the mech up (launchHeight) and away; walking legs take landing damage, hover legs / a jetpack none; never in an obstacle',
+      runs.map((r) => `${r.kind}: top ${r.top.toFixed(2)} m, landing lost ${r.lost.toFixed(1)}${r.landed ? '' : ' NOT LANDED'}${r.clear ? '' : ' IN AN OBSTACLE'}`).join('; '));
+  }
+  // [C166] ARRIVAL (isle): the burrower spawns in the sea, digs in at once and comes up among the mechs - one mech: at it;
+  // three together + one far: in the middle of the three - on the land, out of the obstacles, within arrivalSeconds
+  {
+    const arrive = (n, seed) => {
+      const r = huntOne(dataIsle, 'burrower', seed, { allies: n - 1 });
+      const { s, m, t } = r;
+      const arena = s.world.arena;
+      const g = t.sig;
+      const spots = [];
+      if (n === 1) spots.push(freeSpot(arena, C166_SPOT_ONE.x, C166_SPOT_ONE.z, C166_CLEAR));
+      else {
+        const b = freeSpot(arena, C166_SPOT_GROUP.x, C166_SPOT_GROUP.z, C166_CLEAR);
+        for (const [dx, dz] of C166_GROUP) spots.push(b ? { x: b.x + dx, z: b.z + dz } : null);
+        spots.push(freeSpot(arena, C166_SPOT_FAR.x, C166_SPOT_FAR.z, C166_CLEAR));
+      }
+      if (spots.some((p) => !p)) return null;
+      spots.forEach((p, i) => placeMech(s.mechs[i], p.x, p.z));
+      const k = Math.min(n, C166_GROUP.length);
+      const want = { x: spots.slice(0, k).reduce((a, p) => a + p.x, 0) / k, z: spots.slice(0, k).reduce((a, p) => a + p.z, 0) / k };
+      const startSig = m.sig, startY = m.y, startWet = insideWater(arena, m.x, m.z);
+      const hashes = [];
+      let warn = null, upAt = -1, wet = 0, boxed = 0, ticks = 0;
+      for (let i = 0; i < C166_MAX_TICKS; i++) {
+        s.step(null);
+        ticks++;
+        if (ticks % HUNT_HASH_EVERY === 0) hashes.push(s.stateHash());
+        const e = evCopies(s);
+        const w = e.find((x) => x.type === EV.MONSTER_SIG && x.a === m.slot && x.b === SIG.BURROW_WARN);
+        if (w && !warn) warn = { x: w.x, z: w.z };
+        if (upAt < 0 && m.sig === SIG.BURROW_SURFACE) upAt = ticks;
+        if (warn && (m.sig === SIG.BURROW_WARN || m.sig === SIG.BURROW_SURFACE)) {
+          if (insideWater(arena, m.x, m.z)) wet++;
+          if (inObstacle(arena, m.x, m.z, m.radius)) boxed++;
+        }
+        if (upAt >= 0 && ticks >= upAt + C166_AFTER) break;
+      }
+      const mechsOk = s.mechs.every((o) => !inDeepWater(arena, o.x, o.z) && !inObstacle(arena, o.x, o.z, mechR));
+      const far = n > 1 ? Math.hypot(m.x - spots[n - 1].x, m.z - spots[n - 1].z) : Infinity;
+      return { n, g, m, s, startSig, startY, startWet, warn, upSec: upAt >= 0 ? upAt * s.dt : -1, wet, boxed, mechsOk, hashes,
+        off: warn ? Math.hypot(warn.x - want.x, warn.z - want.z) : -1, far };
+    };
+    const a1 = arrive(1, 'c166-arrive-1'), a4 = arrive(4, 'c166-arrive-4');
+    if (!a1 || !a4) log('C166: arrival check - NELZE (no free spot on the isle for the test mechs)');
+    else {
+      for (const a of [a1, a4]) {
+        const ok = a.startSig === SIG.BURROW_DIG && a.startY === 0 && a.startWet && !!a.warn && a.off <= a.m.radius
+          && a.upSec > 0 && a.upSec <= a.g.arrivalSeconds + C166_TIME_TOL && a.wet === 0 && a.boxed === 0 && a.mechsOk
+          && (a.n === 1 || a.far > a.g.arrivalSpread);
+        check(ok, a.n === 1 ? 'C166: burrow arrival, 1 mech - digs in at the spawn in the sea, comes up at the mech (land, no obstacle) within arrivalSeconds'
+          : 'C166: burrow arrival, 4 mechs - comes up in the middle of the three together, not at the far one (land, no obstacle) within arrivalSeconds',
+        `dig at spawn ${a.startSig === SIG.BURROW_DIG}, spawn in the water ${a.startWet}, up after ${a.upSec.toFixed(2)} s (limit ${a.g.arrivalSeconds}), `
+          + `${a.off.toFixed(2)} m from the expected spot (r ${a.m.radius.toFixed(1)}), wet ${a.wet}, in an obstacle ${a.boxed}, mechs ok ${a.mechsOk}`);
+      }
+      const b4 = arrive(4, 'c166-arrive-4');
+      const d = a4.hashes.findIndex((x, i) => x !== b4.hashes[i]);
+      check(d === -1 && a4.hashes.length === b4.hashes.length && a4.hashes.length > 0,
+        'C166: determinism - the burrowing arrival and the throws, same seed -> same hashes',
+        d === -1 ? `${a4.hashes.length} hashes` : `first difference at sample ${d}`);
+    }
   }
   // PULL: drag + bite; a side step dodges; damage breaks the drag
   {
@@ -2351,7 +2487,7 @@ const C113_TRIAL_TICKS = 30 * 8;       // at most this long per trial
 const C113_DET_TICKS = 30 * 150;       // 4 bots on the isle with every signature on
 // docs/notes/c113-hunter-ranged-signatures.md: the 'C107 Defense' hash (seed c107-defense, 90 s, 3 allies) after the
 // foreign block C117 (coordinator 2026-12-14; C110_DEFENSE_HASH_C107 above predates C117 and stays as it is)
-const C113_DEFENSE_HASH_C107 = 2697638473;   // C157: weak spots on the moving body (was 3440812354). C121: stateHash + meleeVariant (was 126628576)
+const C113_DEFENSE_HASH_C107 = 3231867330;   // C162: the new Defense monsters (was 1641403825; docs/notes/c162-game.md). C169: Defense monsters overtake and use lanes (was 2697638473; docs/notes/c169-defense-path.md). C157: weak spots on the moving body (was 3440812354). C121: stateHash + meleeVariant (was 126628576)
 const C113_SHIELD_MECH = 'c113Shield';   // a test mech with a raisable shield arm (left trigger), as dev/shield-checks.js
 
 /** data/hunter.json without any rangedSignature (the reference of "ranged signatures off = as before C113") */

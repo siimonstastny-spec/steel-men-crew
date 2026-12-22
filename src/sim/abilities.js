@@ -21,6 +21,7 @@
 import { EV } from './events.js';
 import { sumHp, updateMobility, damageMech } from './damage.js';
 import { groundAt } from './barriers.js';
+import { resetParts, shieldRechargeFactor } from './partMechanics.js';   // [C180] passive abilities of the new parts
 
 /** Damage kinds of the simulation (data: balance.damage.kindByWeaponType; weapon.damageKind, projectile.dmgKind) */
 export const DAMAGE_KIND = Object.freeze({ PHYSICAL: 0, ENERGY: 1 });
@@ -189,6 +190,7 @@ export function resetAbilities(m) {
   m.regenOn = false;
   m.regenHitTick = -1;
   refreshAbilities(m);
+  resetParts(m);   // [C180] reactor, aura, harpoon, beam ramp
 }
 
 /** Part of a pool a damage kind may take: pool - (max - capacity of the parts absorbing that kind), >= 0 */
@@ -407,12 +409,13 @@ export function stepAbilities(sim, dt) {
       continue;
     }
     refreshAbilities(m);
+    const recharge = shieldRechargeFactor(m);   // [C180] cooling legs (1 = none)
     if (m.partShield < m.partShieldMax) {
-      m.partShield += m.partShieldRegen * dt;
+      m.partShield += m.partShieldRegen * recharge * dt;
       if (m.partShield > m.partShieldMax) m.partShield = m.partShieldMax;
     }
     if (m.areaShield < m.areaShieldMax) {
-      m.areaShield += m.areaShieldRegen * dt;
+      m.areaShield += m.areaShieldRegen * recharge * dt;
       if (m.areaShield > m.areaShieldMax) m.areaShield = m.areaShieldMax;
     }
     if (ab.regen.length === 0) continue;

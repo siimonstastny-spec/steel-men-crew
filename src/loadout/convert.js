@@ -50,6 +50,9 @@ export function loadoutToMech(catalog, loadout) {
     // (named modelLoadout, not modelParts: MECH_VIEW.modelParts is the sim part -> model part map of the views)
     modelLoadout: { legs: loadout.legs, torso: loadout.torso, armL: loadout.armL, armR: loadout.armR },
     weapons: ids,
+    // [C180] what the new parts' mechanics ask about their target: armour inside the part HP (drill fist, rivets), mass (harpoon)
+    armorTerms: { ...s.armorTerms },
+    mass: s.mass,
   };
   // shield arms (block C8, from summarize: the arm's HP split into the part and the shield): [left, right] =
   // { hp, absorb } | null; omitted when the loadout has none

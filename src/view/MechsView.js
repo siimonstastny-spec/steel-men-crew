@@ -41,11 +41,17 @@
 // them (hover_hit), a hover wreck does not tip over - it keeps animating hover_death (falls, holds) and its wreck burst
 // waits for the landing (holdsWreckBurst / emitLandings, ArenaView). isHover(mi) tells the audio to skip the steps.
 
+// [C181] Moving nodes of the parts (barrels, drills, spear tips, whip, dampers, drones ...: PartNodes.js, data/partNodes.json):
+// one PartNodes per slot whose model has such a part (partNodes[slot]; null = none), stepped after the animator within
+// GRAPHICS.partNodes.distance; events through onBarrel / onStomp / onBlink / onSlotShot (ArenaView).
+
 import * as THREE from 'three';
 import { approach, clamp, lerp, lerpAngle, DEG_TO_RAD } from '../sim/math.js';
 import { TEAM } from '../sim/world.js';   // [C20] paint team in a free for all
 import { PHASE } from '../sim/ArenaSim.js';   // [C21] round over: no leg swing in place
-import { effectScale, animGraphics } from '../core/Graphics.js';
+import { effectScale, animGraphics, effectDensity } from '../core/Graphics.js';
+import { GRAPHICS } from '../config.js';   // [C181] partNodes
+import { PartNodes, getPartNodeData } from './PartNodes.js';   // [C181]
 import { ANIM_VIEW, ANIM_RIG } from '../config/anim.js';   // [C57] until config.js re-exports it; [C133] ANIM_RIG.airDefaultClips
 import { getAnimLibrary } from '../anim/v2/RigLibrary.js';   // [C121]
 import { ArmTracker } from '../anim/ArmTracker.js';
@@ -53,6 +59,7 @@ import { createArmInput } from '../anim/armPhase.js';
 import { resetToRest } from '../anim/rest.js';
 import { COSMETICS_VIEW } from '../config/cosmetics.js';   // [C18] until config.js re-exports it
 import { CosmeticLibrary } from '../cosmetics/CosmeticLibrary.js';
+import { CosmeticFlames } from './fx/CosmeticFlames.js';   // [C175] burning cosmetics (demon horns)
 import { matchCosmeticsFor } from '../cosmetics/matchCosmetics.js';
 import { isArmBroken } from './armState.js';   // [C60]
 import { mechModelKey, modelPartsFor } from './assets/mechModelKey.js';   // [C62]
@@ -62,7 +69,7 @@ import { steelfrontFogOf } from './steelfrontVision.js';   // [C142] Steelfront 
 import { respawnWaitsForBreak } from '../sim/defense.js';   // [C76 x C78] a wreck waiting for the break stays
 import { BUNKER_VIEW } from '../config.js';   // [C68] shaft depth
 import { groundAt } from '../sim/barriers.js';       // [C68] sunken bunker floor / ramps
-import { ACT_MOVE, FLIGHT_PHASE, activeOf, flightPhase, hiddenFrom } from '../sim/activeAbilities.js';   // [C86]
+import { ACT_MOVE, FLIGHT_PHASE, activeOf, flightPhase, flightPhaseTime, hiddenFrom } from '../sim/activeAbilities.js';   // [C86]
 import { ACTIVE_VIEW } from '../config.js';   // [C86] active abilities: cloak materials, jet flame
 import { dealPaints, paintsApply } from '../sim/paint.js';   // [C136] palette paint (co-op / Practice / free for all)
 import { campaignTeamColors, loadPaintPalette, loadSidePaints, paintColor, paintIndex, paintPaletteNow, sidePaintsNow } from '../cosmetics/paints.js';
@@ -130,6 +137,7 @@ export class MechsView {
     this.modelTypes = models?.types ?? [];
     this.cosmeticsByIndex = Array.isArray(models?.cosmetics) ? models.cosmetics : null;   // [C18]
     this.cosmeticLibrary = null;     // [C18] created on the first mech that wears anything, disposed here
+    this.cosmeticFlames = new CosmeticFlames(scene);   // [C175] its mesh is made on the first flame
     this.hideFar2 = COSMETICS_VIEW.hideDistance * COSMETICS_VIEW.hideDistance;
     this.slots = [];   // mech indices drawn here
     for (let i = 0; i < sim.mechs.length; i++) if (i !== sim.playerIndex) this.slots.push(i);
@@ -270,6 +278,10 @@ export class MechsView {
     this.cloakDraw = new Uint8Array(n);
     this.cloakTime = 0;
     this.flameT = new Float32Array(n);
+    // [C181] PartNodes per slot (undefined = not looked at yet, null = nothing moves), time gathered while far, drawn now
+    this.partNodes = new Array(n).fill(undefined);
+    this.partDt = new Float32Array(n);
+    this.drawn = new Uint8Array(n);
     this.reset();
   }
 
@@ -434,6 +446,8 @@ export class MechsView {
     this.dNext = 0;
     this.sparkT?.fill(0);   // [C60]
     for (const pair of this.trackers ?? []) { pair[0].reset(); pair[1].reset(); }   // [C57]
+    for (const pn of this.partNodes) pn?.reset();   // [C181]
+    this.partDt.fill(0);
     for (let i = this.debrisBase; i < this.mesh.count; i++) this.mesh.setMatrixAt(i, _zero);
     this.mesh.instanceMatrix.needsUpdate = true;
     this.clearModelDebris();
@@ -677,6 +691,11 @@ export class MechsView {
       animator.setSprint(live && m.sprinting === true);   // [C121] Shift = run_<gait>
       this.airClip(animator, m, live);   // [C86] jetpack takeOff / fly / land clips of the ability data
       if (m.def.hasShieldRaise) this.shieldClips(animator, m);   // [C108 clips] before the animator's update
+      const pn = this.partNodes[s];
+      if (pn) {   // [C181] a stomp lifts a foot (not beyond the distance where the nodes stand still)
+        const on = this.partDt[s] === 0;
+        animator.setLegLift(on ? pn.legLift(0) : 0, on ? pn.legLift(1) : 0);
+      }
       if (live || animator.hover) this.animate(animator, s, m, dt, alpha, speed, pitch, x, z);   // a wreck keeps its last pose
     } else {
       model.setPose(0, twist, this.armRaise + pitch, swing);   // [C2M] fixed pose until the animation library is loaded
@@ -688,6 +707,7 @@ export class MechsView {
         }
       }
     }
+    this.stepPartNodes(model, s, m, x, z, dt);   // [C181] after the joints are posed
     if (m.def.hasShieldRaise) this.shieldPose(model, s, m, !!animator);   // [C108] after the clips / the fixed pose
     const fBase = s * this.partCount;
     for (let pi = 0; pi < this.partCount; pi++) {
@@ -700,6 +720,64 @@ export class MechsView {
     }
     model.setDamage('legs', live ? 0 : 1);   // the pelvis has no HP of its own: dark only on the wreck
   }
+
+  /**
+   * [C181] Named nodes of slot s's parts this frame (PartNodes): made once the table is loaded, still beyond
+   * GRAPHICS.partNodes.distance from the camera (the time is not lost). No allocation per frame.
+   */
+  stepPartNodes(model, s, m, x, z, dt) {
+    let pn = this.partNodes[s];
+    if (pn === null) return;
+    if (pn === undefined) {
+      const data = getPartNodeData();
+      if (!data) return;
+      pn = this.partNodes[s] = PartNodes.create(model, data);
+      if (!pn) return;
+    }
+    const cfg = GRAPHICS.partNodes[effectDensity()] ?? GRAPHICS.partNodes.full;
+    this.partDt[s] += dt;
+    if (this.camera) {
+      const c = this.camera.position;
+      if ((x - c.x) * (x - c.x) + (z - c.z) * (z - c.z) > cfg.distance * cfg.distance) return;
+    }
+    const sides = this.armSide[s];
+    const inputs = this.armInputs[s];
+    const L = sides[0] >= 0 ? m.arms[sides[0]] : null;
+    const R = sides[1] >= 0 ? m.arms[sides[1]] : null;
+    const ramp = m.beamRamp;
+    pn.update(this.partDt[s], L ? inputs[0] : null, R ? inputs[1] : null, m,
+      ramp && L ? ramp[L.mount.index] : 0, ramp && R ? ramp[R.mount.index] : 0, cfg);
+    this.partDt[s] = 0;
+  }
+
+  /** [C181] PartNodes of mech index mi or null */
+  partNodesOfMech(mi) {
+    const s = mi >= 0 && mi < this.slotOf.length ? this.slotOf[mi] : -1;
+    return s >= 0 ? this.partNodes[s] ?? null : null;
+  }
+
+  /** [C181] Was mech index mi drawn in the last update()? (fog of war, waiting for a lift ... = false) */
+  isDrawn(mi) {
+    const s = mi >= 0 && mi < this.slotOf.length ? this.slotOf[mi] : -1;
+    return s >= 0 && this.drawn[s] === 1;
+  }
+
+  /** [C181] EV.FIRE of arm ai of mech mi: c = the muzzle of an arm with several barrels (before muzzleWorld) */
+  onBarrel(mi, ai, c) {
+    const pn = this.partNodesOfMech(mi);
+    if (!pn) return;
+    const s = this.slotOf[mi];
+    const k = this.armSide[s][0] === ai ? 0 : this.armSide[s][1] === ai ? 1 : -1;
+    if (k < 0 || pn.barrels(k) < 2) return;
+    pn.setBarrel(k, c);
+    const an = this.animators[s];   // may be false (creating it failed): ?. would not stop at it
+    if (an) an.setBarrel(k === 0 ? 'armL' : 'armR', c);
+  }
+
+  /** [C181] EV.STOMP / EV.BLINK of mech mi, a shot of its torso slot (a drone leaves its cell) */
+  onStomp(mi) { this.partNodesOfMech(mi)?.stomp(); }
+  onBlink(mi) { this.partNodesOfMech(mi)?.blink(); }
+  onSlotShot(mi) { this.partNodesOfMech(mi)?.launchDrone(); }
 
   /**
    * [C109] Drawn knock-down blend 0..1 (smoothstep) of slot s: towards 1 while mech m is alive and downed (sim / snapshot
@@ -783,8 +861,8 @@ export class MechsView {
   }
 
   /**
-   * [C86] Air layer of the animator: a running flight plays its ability's clips (data `clips`: takeOff over the climb share
-   * of the flight, fly looped, land over the descent share); anything else = none (the layer eases out)
+   * [C86] Air layer of the animator: a running flight plays its ability's clips (data `clips`: takeOff over the climb,
+   * fly looped, land over the descent); anything else = none (the layer eases out)
    */
   airClip(animator, m, live) {
     const R = this.sim.world.act;
@@ -792,11 +870,10 @@ export class MechsView {
     const a = phase !== FLIGHT_PHASE.NONE ? activeOf(R, m, m.actSlot) : null;
     const clips = a ? (a.clips ?? ANIM_RIG.airDefaultClips) : null;   // [C133] the RTS data has no clips any more
     if (!clips) { animator.setAir(null, 0, false); return; }
-    const t = m.actDur > 0 ? m.actT / m.actDur : 1;
-    const share = R.climbShare;
-    if (phase === FLIGHT_PHASE.TAKE_OFF) animator.setAir(clips.takeOff, clamp(t / share, 0, 1), false);
-    else if (phase === FLIGHT_PHASE.LAND) animator.setAir(clips.land, clamp((t - (1 - share)) / share, 0, 1), false);
-    else animator.setAir(clips.fly, m.actT - share * m.actDur, true);
+    const t = flightPhaseTime(R, m, phase);   // [C170] the simulation knows the curve: share of the climb / fall, s in FLY
+    if (phase === FLIGHT_PHASE.TAKE_OFF) animator.setAir(clips.takeOff, t, false);
+    else if (phase === FLIGHT_PHASE.LAND) animator.setAir(clips.land, t, false);
+    else animator.setAir(clips.fly, t, true);
   }
 
   /** [C57] Arm state -> animator; far / off-screen mechs recompute every N-th frame (the time gathered is not lost) */
@@ -869,6 +946,7 @@ export class MechsView {
 
   /** [C67] Slot s not drawn this frame (team deathmatch: the mech waits below ground before its first ride) */
   hideSlot(s) {
+    this.drawn[s] = 0;   // [C181]
     const model = this.models[s];
     if (model) { model.root.visible = false; return; }
     const base = s * this.boxes.length;
@@ -933,6 +1011,8 @@ export class MechsView {
     this.modelKeys[s] = key;
     if (this.animators[s]) this.animators[s].dispose();
     this.animators[s] = null;
+    this.partNodes[s]?.dispose();   // [C181]
+    this.partNodes[s] = undefined;
     const old = this.models[s];
     this.restoreCloak(s);   // [C86 review] its own materials back first (else dispose() would free the shared cloak ones)
     if (old) { old.root.removeFromParent(); old.dispose(); }
@@ -1054,6 +1134,7 @@ export class MechsView {
       if (!mechShown(sim, this.slots[s])) { this.hideSlot(s); continue; }
       if (this.fog && !this.fog.mechShown(this.slots[s])) { this.hideSlot(s); continue; }   // [C142] Steelfront fog of war
       if (this.liftWaiting(s, m)) { this.hideSlot(s); continue; }   // [C76] Defense: waits below for a bay
+      this.drawn[s] = 1;   // [C181]
       if (m.def !== this.slotDef[s]) this.changeLoadout(s, m);   // [C67] a respawn in another loadout: its model
       const riding = m.arriving > 0;
       // [C68] + the ground under the mech (sunken bunker floor / ramp, barriers.js groundAt; 0 elsewhere) and the ride
@@ -1130,6 +1211,12 @@ export class MechsView {
         mesh.setColorAt(base + b, _c);
       }
     }
+    // [C175] flames of burning cosmetics, after the poses; a hidden (cloaked) enemy shows none
+    const flames = this.cosmeticFlames;
+    if (flames.begin(dt, this.camera)) {
+      for (let s = 0; s < this.slots.length; s++) if (this.models[s] && this.cloakDraw[s] !== CLOAK_DRAW.ENEMY) flames.addModel(this.models[s]);
+    }
+    flames.end();
     this.updateDebris(dt);
     this.updateModelDebris(dt);
     mesh.instanceMatrix.needsUpdate = true;
@@ -1255,10 +1342,15 @@ export class MechsView {
     this.cloakAlly.dispose();
     this.cloakEnemy.dispose();
     this.clearModelDebris();
-    for (let s = 0; s < this.animators.length; s++) { this.animators[s]?.dispose(); this.animators[s] = null; }   // [C57]
+    for (let s = 0; s < this.animators.length; s++) {   // [C57]
+      if (this.animators[s]) this.animators[s].dispose();   // [C181] false = creating it failed (?. would throw)
+      this.animators[s] = null;
+    }
+    for (let s = 0; s < this.partNodes.length; s++) { this.partNodes[s]?.dispose(); this.partNodes[s] = null; }   // [C181]
     for (let s = 0; s < this.models.length; s++) { this.models[s]?.dispose(); this.models[s] = null; }
     this.cosmeticLibrary?.dispose();   // [C18] after the models that wore its pieces
     this.cosmeticLibrary = null;
+    this.cosmeticFlames.dispose();     // [C175]
     this.scene.remove(this.mesh);
     this.mesh.dispose();
     this.geometry.dispose();

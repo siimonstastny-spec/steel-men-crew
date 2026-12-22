@@ -95,6 +95,45 @@ async function main() {
         snipers.map((id) => `${id} ${sw(id)?.range}`).join(', '));
     }
   }
+  // [C179] the 16 parts added from the RTS (data/loadout.json rtsParts.enable): weapon types, slot weapons, ability records
+  {
+    const added = all.filter((p) => p.added);
+    const types = { 'CannonTwin.arm': 'cannon', 'CannonMagnetic.arm': 'sniper', 'FistDrill.arm': 'fist', 'GunRivet.arm': 'autocannon',
+      'WhipPlasma.arm': 'fist', 'OrbPlasma.arm': 'cannon', 'BeamMelter.arm': 'laser', 'SpearPhoton.arm': 'fist' };
+    check(added.length === loadoutData.rtsParts.enable.length, `C179: the ${loadoutData.rtsParts.enable.length} added parts are offered`, `${added.length}`);
+    const badType = Object.entries(types).filter(([id, t]) => typeOf(id) !== t).map(([id]) => `${id} ${typeOf(id)}`);
+    check(badType.length === 0 && typeOf('Bomber.arm') === 'cannon', 'C179: added arms map to the expected weapon types (rivets = rapid, Bomber stays a cannon)', badType.join(', '));
+    const aux = (id) => getPart(catalog, id)?.auxWeapon;
+    check(aux('Stomp.legs')?.behavior === 'area' && aux('DroneSwarm.torso')?.behavior === 'drone', 'C179: stomp = E area weapon, [C180] drone swarm = Q homing drones');
+    const ab = (id) => getPart(catalog, id)?.abilities?.[0] ?? {};
+    const raw = (id) => { const [set, section] = id.split('.'); return stats.parts[set][section].abilities[0]; };
+    const S = loadoutData.abilities.active;
+    check(near(ab('Harpoon.torso').range, raw('Harpoon.torso').range * S.rangeScale) && near(ab('Harpoon.torso').breakRange, raw('Harpoon.torso').breakRange * S.rangeScale)
+      && near(ab('Harpoon.torso').pullSpeed, raw('Harpoon.torso').pullSpeed * S.speedScale)
+      && near(ab('Harpoon.torso').damagePerSecond.physical, raw('Harpoon.torso').damagePerSecond.physical * S.damageScale)
+      && near(ab('Phase.legs').range, raw('Phase.legs').range * S.rangeScale) && near(ab('Command.torso').radius, raw('Command.torso').radius * S.rangeScale)
+      && ['Damper.legs', 'Reactor.torso', 'Cooling.legs'].every((id) => JSON.stringify(ab(id)) === JSON.stringify(raw(id))),
+    'C179: ability records in Crew units (harpoon, blink, commandAura scaled; stability, reactor, cooling as in the RTS)');
+    // a match with them runs without errors and the same way twice (the simulation ignores the new abilities until C180)
+    const bad = [];
+    for (const f of catalog.factionIds) {
+      const own = (section) => added.filter((p) => p.section === section && availableTo(p, f)).map((p) => p.id);
+      const l = { faction: f, legs: own('legs')[0], torso: own('torso')[0], armL: own('arm')[0], armR: own('arm')[1] };
+      const v = validateLoadout(catalog, l);
+      if (!v.ok) { bad.push(`${f}: ${v.errors.map((e) => `${e.code} ${e.slot}`).join(', ')}`); continue; }
+      const { patch } = buildBalancePatch(catalog, [{ id: LOADOUT_IDS.playerMech, loadout: l }]);
+      const b = mergeBalancePatch(balance, patch);
+      const hash = () => {
+        const sim = new ArenaSim({ balance: b, arena: duelArena, match: resolveMatch(b, 'duel', { playerMech: LOADOUT_IDS.playerMech, enemies: 1 }), rules, seed: 9, createBrain, autoPlayer: true });
+        for (let i = 0; i < 1500 && sim.result === RESULT.NONE; i++) sim.step(null);
+        return `${sim.stateHash()} ${Math.round(sim.mechs[0].stats.damageDealt)}`;
+      };
+      const a = hash();
+      if (a !== hash()) bad.push(`${f}: two runs differ`);
+      if (a.endsWith(' 0')) bad.push(`${f}: no damage dealt`);
+    }
+    check(bad.length === 0, 'C179: a mech of the four added parts per faction is valid, fights and hashes the same twice', bad.join('; '));
+  }
   check(getPart(catalog, 'Shield.arm') && getPart(catalog, 'Shield.arm').weapon === null, 'a shield arm has no weapon (empty mount / bash)');
   check(partsFor(catalog, 'earth', 'arm').every((p) => availableTo(p, 'earth')) && !partsFor(catalog, 'earth', 'arm').some((p) => p.set === 'GunMini')
     && partsFor(catalog, 'mars', 'arm').some((p) => p.set === 'GunMini'), 'faction exclusive parts: GunMini is Mars only');

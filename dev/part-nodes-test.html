@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>STEEL MEN: Crew – pohyblivé díly mechů (dev, C181)</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1d1f; color: #e6e9ec; font-family: system-ui, sans-serif; }
+    #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+    #panel { position: fixed; top: 0; left: 0; width: 300px; max-width: 100%; max-height: 100%; overflow: auto; box-sizing: border-box;
+      padding: 8px 10px; background: rgba(27, 29, 31, 0.82); font-size: 13px; }
+    #panel label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+    #panel label > span { min-width: 70px; }
+    #panel select, #panel button { font: inherit; padding: 5px 8px; min-height: 32px; border: 1px solid #55595e; border-radius: 4px;
+      background: #2b2e31; color: inherit; }
+    #panel input[type=range] { flex: 1; }
+    #panel button.on { background: #4a6d9a; border-color: #7fa3d0; }
+    .row { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+    #info { margin: 6px 0 0; font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+    body.checks #panel { width: 100%; height: 100%; background: #1b1d1f; }
+    body.checks .live { display: none; }
+  </style>
+  <script type="importmap">
+    { "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <canvas id="view" class="live"></canvas>
+  <div id="panel">
+    <b>Pohyblivé díly mechů (C181)</b>
+    <div class="live">
+      <label><span>díl</span><select id="part"></select></label>
+      <label><span>ruka</span><select id="side"><option value="armL">levá (armL)</option><option value="armR">pravá (armR)</option><option value="both">obě</option></select></label>
+      <label><span>grafika</span><select id="level"><option>full</option><option>reduced</option><option>minimal</option></select></label>
+      <label><span>rychlost</span><input id="speed" type="range" min="0" max="16" step="0.5" value="0"><b id="speedV">0</b></label>
+      <div class="row">
+        <button id="play">znovu</button>
+        <button id="loop" class="on">opakovat</button>
+        <button id="slow">zpomalit ×0,2</button>
+        <button id="pause">pauza</button>
+        <button id="step">+1/60 s</button>
+        <button id="near">zblízka</button>
+      </div>
+    </div>
+    <pre id="info">loading…</pre>
+  </div>
+  <script type="module" src="./part-nodes-test.js"></script>
+</body>
+</html>

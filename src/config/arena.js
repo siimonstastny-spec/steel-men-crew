@@ -216,6 +216,44 @@ export const ARENA_DEFENSE = {
   coreSlotDetourMax: 26,       // ... but at most this far (centre from the wall; forefield.json keeps ~28 m round the building
                                // clear except the radar tower; a brute round striking brutes needs 24.9) ...
   coreSlotDetourArrive: 1.5,   // ... until it is this close to its place along the ring: then it turns in (front row)
+  // [C169] on the way (before that ring / the strike distance of a mech) monsters overtake slower ones and use the width of
+  // the way (src/sim/monsterSteer.js): every thinkSeconds each of these angles off the flow field's direction gets a cost,
+  // the cheapest one wins. Defense only. Notes and measurements: docs/notes/c169-defense-path.md
+  steer: {
+    lookSeconds: 3,            // bodies in front it would touch within this many seconds count ...
+    gap: 0.8,                  // ... "touch" = closer than the two radii + this (m) ...
+    gapShare: 0.12,            // ... + this x the radius of the other one (a wider curve round a boss)
+    anglesDeg: [12, 24, 36, 50, 65, 80],   // angles tried to each side (straight on always)
+    angleCost: 0.7,            // cost of 90 degrees off the way to its point ...
+    bodyBase: 0.15,            // ... of a body in the way at lookSeconds ...
+    bodyCost: 1,               // ... + this when it is touched at once ...
+    sideCost: 0.25,            // ... of changing the side it passes on ...
+    wallCost: 2,               // ... of a wall / structure cell at wallNear m ...
+    wallFarCost: 0.3,          // ... and at wallFar m
+    wallNear: 5,
+    wallFar: 11,
+    holdSeconds: 1.2,          // the side it passes on is kept at least this long
+    keepCost: 0.35,            // cost of 90 degrees away from the angle chosen last time (no flicker between two ways)
+    turnSpring: 5,             // the body turns into its way as a damped spring of this stiffness (1 / s), at most at its turn rate
+    turnPace: 0.35,            // turning on the way it keeps at least this share of its speed (it walks where it faces)
+    followSeconds: 0.9,        // nowhere to pass: it slows to the pace of the one in front this long before touching it ...
+    followGain: 1.2,           // ... + this (m/s) per metre still free between them ...
+    paceMin: 0.15,             // ... at least this share of its own speed ...
+    paceRate: 2.5,             // ... and the pace changes by this share per second
+    stillMove: 2,              // within this of a point (m) ...
+    stillSeconds: 2,           // ... this long = wedged in a crowd: as long straight on by the old rules (push, slide round)
+    shooterGap: 0.5,           // a shooter this close (m) to a wedged one that cannot get past it ...
+    shooterYield: 1.5,         // ... shuffles aside this fast (m/s)
+    slipSpeed: 6,              // between a mech and a wall it gives way along the wall this fast (m/s)
+    // the point it heads for: the farthest one it sees of the field's way, moved across by its own lane (monster id)
+    leadSteps: 9,              // the way ahead is looked at in this many steps ...
+    leadStep: 4,               // ... of this length (m)
+    leadNear: 1,               // nearer to the point than this it follows the field itself
+    laneMax: 13,               // the lanes lie at most this far to each side of the way (m) ...
+    laneShare: 0.85,           // ... within this share of the free width there (so they draw in at a gate)
+    probeStep: 2,              // free ground is searched in steps of this (m)
+    fade: 10,                  // the last metres before the ring / strike distance everything above runs out
+  },
   // C74: building in the Defense mode (src/sim/structures.js, crystals.js) - rules, not balance (balance: data/defense.json
   // build). Structures are dynamic obstacles (world.arena.obstacles after the static ones): mechs, monsters, shots and the
   // bots' navigation all read them there.
@@ -393,6 +431,13 @@ export const ARENA_DEFENSE = {
       rollStopMargin: 1.5,     // m: a roll whose lane meets an obstacle (any height) ends this far before it (crash)
       rollHitSlack: 0.5,       // m: the rolling ball hits a mech within its radius + mech radius + this (centres)
       diveMinMove: 60,         // m: a dive surfaces at least this far from where it went down (else the farthest point)
+      // [C166] the Burrower (data signature digCrouch / digSlide / launchHeight / landDamage / softLanding / arrival*)
+      digEase: 1.6,            // going under: depth = hidden depth x (share of the dive after the crouch) ^ this (slow, then in)
+      riseEase: 2,             // coming up: depth = hidden depth x (1 - share of surfaceSeconds) ^ this (out fast, stands up)
+      launchMinHeight: 0.3,    // m: a burst that would lift a mech less than this only throws it aside (as before C166)
+      launchLift: 0.05,        // m: a thrown mech's feet leave the ground by this at once (stepVertical takes it from there)
+      launchMaxSeconds: 6,     // s: a thrown mech not down after this lands without damage (safety net: a stuck flight)
+      arrivalMinUnder: 0.5,    // s: the arrival's way underground takes at least this
     },
     // [C107] look of the attacks (src/view/MonstersView.js, LeapMarkers.js, ArenaView.js): view only, never the simulation
     view: {
@@ -474,7 +519,37 @@ export const ARENA_DEFENSE = {
         tentacleTipHeight: 1.5,   // m: the flying tentacles' tip comes down to this height at the aim's end
         tentacleHoldHeight: 3,    // m: their tip on a caught mech without an aim height (mech def aimY)
         headColor: 0x888888,      // the second head when the type has no view colour
-        sinkTiltDeg: 10,          // digging in / diving: the body tips nose down this much
+        sinkTiltDeg: 10,          // diving: the body tips nose down this much
+        // [C166] the Burrower's whole body tips about its front feet by its depth share d (0 ground .. 1 hidden): going in
+        // nose down (head and fore legs first, its back end last), coming up nose up (mouth first, hind legs last)
+        digTiltDeg: 30,           // going in: nose down this much ...
+        digTiltIn: 0.15,          // ... reached at this depth share ...
+        digTiltLevel: 0.55,       // ... and from this depth share levelling out again (the back end follows it in)
+        riseTiltDeg: 26,          // coming up: nose up this much while deeper than ...
+        riseTiltLevel: 0.4,       // ... this depth share; above it the body levels out and stands
+        riseTiltIn: 0.3,          // [C166 QA] the nose comes up over this depth share from the bottom (no snap from the dig's 0)
+        // [C166] clods of earth flying off when it goes in / comes up (one InstancedMesh, x the effect density)
+        clodMax: 160,             // clods alive at once (all monsters)
+        clodGroundMix: 0.35,      // [C166 QA] a map's ground colour: its surface's colorA towards colorB by this (MonstersView.setMapGround)
+        clodDigRate: 22,          // per s while it digs in (from its front)
+        clodBurst: 34,            // at once when it bursts out
+        clodRiseRate: 16,         // per s while it comes up
+        clodUnderRate: 3,         // per s off the mound while it moves underground
+        clodSize: [0.015, 0.05],  // x the monster's height: smallest .. largest clod (30 m: 0.45 .. 1.5 m)
+        clodUp: [7, 16],          // m/s up at the start
+        clodOut: [3, 10],         // m/s outwards
+        clodGravity: 25,          // m/s2
+        clodSpin: 7,              // rad/s at most
+        clodRest: 0.9,            // s a clod lies after it lands ...
+        clodShrink: 0.5,          // ... then shrinks away over this
+        clodColor: 0x6e5838,      // earth when the map gives no ground colour (HunterSigView.setGroundColor)
+        clodShade: 0.3,           // each clod is up to this share darker
+        // [C166] the mound over a moving burrower (one squashed half ball per monster underground)
+        moundWidthShare: 0.6,     // x its radius across ...
+        moundLengthShare: 0.9,    // ... and along its way
+        moundHeight: 0.06,        // ... x its height high; over a warning it grows by growShare
+        moundGrowShare: 0.6,
+        moundColor: 0x6a5536,
         pullShakeM: 0.06,         // own cockpit while dragged: it shakes this much (m) ...
         pullShakeHz: 13,          // ... this fast (sideways; up and down this share of it) ...
         pullShakeUpShare: 0.5,
@@ -490,6 +565,40 @@ export const ARENA_DEFENSE = {
         flyerFlapHz: 9,           // ... flapping this fast ...
         flyerFlapDeg: 40,         // ... this far
         flyerColor: 0x3d5a2c,
+        // [C163] the flyers as models (src/view/HunterFlyers.js, docs/notes/c163-hive-flyers.md); the diamonds above only until
+        // the model has arrived. Distances in m, shares of the flyer's height; poses: anim.fly / windup / attack / death of the family
+        swarm: {
+          family: 'hive_drone',     // monsterShapes.js
+          height: 2.4,              // m: its body fits the ball that shots hit (data flyerRadius + flyerShotSlack)
+          middle: 0.55,             // the simulation's point is this high in the model
+          reach: 1.4,               // everything of it lies within this round the middle (wings): off screen = not drawn
+          // up to these distances the detailed / the middle model, beyond the simplest one; at most detailMax detailed at once
+          lod: { full: [18, 60], reduced: [9, 40], minimal: [0, 0] },
+          detailMax: { full: 6, reduced: 2, minimal: 0 },
+          turnFollow: 9,            // per s: the body turns into the way it flies ...
+          bankShare: 0.38,          // ... banks by this x its turning (rad per rad/s) ...
+          bankMaxDeg: 50,
+          climbShare: 0.75,         // ... and its nose follows the climb by this share
+          tailFollow: 5, tailLag: 0.12, tailMaxDeg: 16,   // the abdomen comes round later: per s, rad per rad/s, at most
+          headLook: 0.8,            // the head turns into the turn by this x the abdomen's lag
+          bob: 0.05, bobHz: 0.9,    // up and down, a little to the sides
+          dangleDeg: 5,             // the hanging legs swing this far
+          beatSpread: 0.16,         // wing beats differ by this share between the flyers
+          twistDeg: 14,             // the wings twist at the turns of the beat
+          strikeSeconds: 0.55, strikeReach: 5, strikeFollow: 14,   // it strikes this long before it is this near the mech's middle
+          bornSeconds: 0.45, bornSize: 0.3,   // out of the mouth: it grows from this share
+          clientFollow: 8, clientTurn: 0.6,   // a network client: drawn after the snapshots this fast, its speed by this share of the news
+          fall: {
+            poseSeconds: 0.3, wingStop: 9,    // the wings stop, the legs curl up
+            keepSpeed: 0.5, bounceOff: 0.2,   // shot down: goes on with this share of its speed; after a sting it bounces off
+            gravity: 26, spinDeg: 260,
+            bounceFrom: 6, bounce: 0.28, bounceSlide: 0.5, friction: 5, settle: 7,   // falls faster than bounceFrom m/s: bounces
+            sideDeg: 24, backDeg: 168,        // how far it lies rolled over
+            lieSeconds: 3, goneSeconds: 0.9, darkSeconds: 1.2,
+            dust: 2, dustSize: 0.7,
+            touch: 0.4, splash: 8, waterDrag: 3, sinkSpeed: 1.6,   // touches the water this far under its middle (share of its height)
+          },
+        },
         puddleLift: 0.05,         // m: ground pools over the ground (no z-fight) ...
         slimeColor: 0x7fd04a, slimeOpacity: 0.55,
         lavaColor: 0xff5a14, lavaOpacity: 0.8, lavaPulseHz: 1.5, lavaPulseShare: 0.25,
@@ -502,7 +611,23 @@ export const ARENA_DEFENSE = {
         chargeWidth: 0.12,        // ... the aim line while charging starts this thick (m) and narrows to chargeMinShare
         chargeMinShare: 0.15,
         chargeOpacity: 0.5,
-        roarColor: 0xfff2d0, roarOpacity: 0.28, roarSeconds: 0.5,   // the roar's shock cone, shown this long
+        // [C167] roar: rings flying out of the mouths and widening into a cone, up to the real reach and arc of the hit
+        roarSeconds: 0.8,         // the whole show: the first ring leaves at once, the last after roarSpread of it ...
+        roarSpread: 0.35,         // ... each ring flies the rest (1 - roarSpread)
+        roarRings: 5, roarLowRings: 3,         // rings of one roar; weak graphics (< lowEffectScale): never 0, it tells the player
+        roarSegments: 48, roarLowSegments: 24, // corners of a ring ...
+        roarTubeSegments: 8,      // ... and round its thickness
+        roarColor: 0xf4f8ff, roarEdgeColor: 0x4a5a70,   // light core, darker edge: seen against a bright sky and dark ground
+        roarOpacity: 0.65,
+        roarTube: [0.3, 0.7],     // m: half thickness of a ring at the mouths and at the end (x the monster's scale)
+        roarSoft: 0.8,            // soft edge: 0 = sharp .. 1 = fades from the middle of the thickness
+        roarCore: [0.6, 0.95],    // the colour goes from the edge's to the core's between these (1 = the middle of the thickness)
+        roarMouth: { up: 0.71, ahead: 0.66, radius: 0.2 },   // first ring, shares of the monster's height: the middle between
+                                  // the Twinmaw's two mouths in its strike pose, wide enough to pass through both
+        roarEase: 1.6,            // 1 = even speed, more = fast out of the mouth, slower at the end
+        roarFadeIn: 0.08, roarFadeFrom: 0.75,   // shares of a ring's flight: shown by the first, fading from the second
+        roarMaxHalfDeg: 70,       // a wider arc is drawn as this (the radius grows with its tangent)
+        roarGroundDepth: 1,       // m: no part of a ring goes deeper under the ground (y 0) than this
         flashColor: 0xffffff, flashSize: 6, flashSeconds: 0.35,     // the lure's flash ball (m radius x size), this long
         segments: 16,             // round meshes (pools, beams, columns); weak graphics (effect density < lowEffectScale) ...
         lowSegments: 8,           // ... this many
@@ -962,6 +1087,7 @@ export const ARENA_HUD = {
     tcWidthPx: 220, tcHeightPx: 46,
     defTopPx: 56, defWidthPx: 220, defHeightPx: 124,   // Defense panel: under the torso panel, height with the boss bar
     crossArmInsetPx: 22, crossArmWidthPx: 92, crossArmTopPx: 26, crossArmHeightPx: 36,   // .smc-arm (3 rows)
+    crossArmShieldPx: 14,       // [C172] + the arm shield's row under them (only with a shield arm)
     crossReachGlassPx: 72, crossReachYPx: 72,   // .smc-hitdir radius
     lockLabelHeightPx: 16,      // .smc-lock-label line (12 px text); its offset above the crosshair = lockLabelAbovePx
     scaleStep: 0.05,            // the stats / Defense panels shrink in these steps (down to the text floor) when nothing else fits
@@ -1132,6 +1258,7 @@ export const DEFENSE_VIEW = {
   deathSparks: 8,
   bossDeathIchor: 90,
   bossDeathSparks: 48,
+  deathIchorSizeMax: 1.3,    // [C162] a Defense monster's death: pieces at most DEFENSE_FX.ichorSize x this (their throw still grows with it)
   ichorDarkShare: 0.6,       // ichor colour = the type colour x this
   slamShakeReachShare: 2,    // an area strike (boss) shakes the cockpit within its reach x this
   slamDust: 6,               // smoke puffs of an area strike hitting the ground ...
@@ -1176,6 +1303,11 @@ export const DEFENSE_VIEW = {
     darkShare: 0.45,         // darkens towards dieDarkColor by this share (smooth over the whole death)
     landDust: 14,            // smoke puffs when it hits the ground (land; x the effect density) ...
     landDustSize: 2.4,       // ... their size x the monster's fx size
+    // [C162] Defense monsters that end lying: dust round the edge of the lying body, small and low (it must not hide the corpse)
+    lieDustPuffs: 8,         // puffs round it (each x the effect density, at least 1) ...
+    lieDustSize: 0.2,      // ... their size x the monster's fx size (height / fxRefHeight) ...
+    lieDustRing: 0.9,        // ... this far from the body / the head (x its radius) ...
+    lieDustLift: 0.3,        // ... m over the ground
     landSplash: 26,          // splash particles when it hits the water (shallows / sea; x the effect density)
     bubblesPerSec: 12,       // bubbles while it sinks in the water (x the effect density)
     pool: 1.15,              // a pool of its fluid under it: radius = its radius x this ...

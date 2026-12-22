@@ -2,12 +2,12 @@
 // over plain objects (a progress draft inside Profile.updateProgress, a loadout of the network, an enemy of a mission).
 //
 //   repairCosmetics(cat, loadout.cosmetics, { faction, owned })   // -> { cosmetics: {...} | null, dropped: [id] }
-//   updateProgress((p) => mountCosmetic(p, cat, 'head', 'bunny_ears', owned));   // -> { ok, code }
-//   updateProgress((p) => mountCosmetic(p, cat, 'head', null, owned));           // take it off
+//   updateProgress((p) => mountCosmetic(p, cat, 'headSet', 'bunny_ears', owned));   // -> { ok, code }
+//   updateProgress((p) => mountCosmetic(p, cat, 'headSet', null, owned));           // take it off
 //   updateProgress((p) => repairProgressCosmetics(p, cat, owned));               // active + saved loadouts (hangar data load)
 // A worn item that is unknown, of another slot, of another faction or not owned is dropped (a repair, never an error).
 import { cosmeticFitsFaction, getCosmetic } from './catalog.js';
-import { cleanCosmeticsShape, validCosmeticSlot } from './shape.js';
+import { cleanCosmeticsShape, currentCosmeticSlot, validCosmeticSlot } from './shape.js';
 
 /** Error codes of mountCosmetic / acquireCosmetic (i18n: cosmetics.error.<code>) */
 export const COSMETIC_ERROR = Object.freeze({
@@ -32,8 +32,9 @@ export function repairCosmetics(cat, data, { faction = null, owned = null } = {}
     out[slot] = id;
     n++;
   }
-  // garbage the shape check removed counts as dropped too (the caller only needs to know that something changed)
-  if (data && typeof data === 'object') for (const [slot, id] of Object.entries(data)) if (id && !shape?.[slot] && typeof id === 'string') dropped.push(id);
+  // garbage the shape check removed counts as dropped too (the caller only needs to know that something changed);
+  // [C177] an item moved from an old slot key to its new one (currentCosmeticSlot) is kept, not dropped
+  if (data && typeof data === 'object') for (const [slot, id] of Object.entries(data)) if (id && typeof id === 'string' && shape?.[currentCosmeticSlot(slot)] !== id) dropped.push(id);
   return { cosmetics: n > 0 ? out : null, dropped };
 }
 
@@ -41,7 +42,8 @@ export function repairCosmetics(cat, data, { faction = null, owned = null } = {}
 export function repairLoadoutCosmetics(loadout, cat, owned = null) {
   if (!loadout || !loadout.cosmetics) return false;
   const r = repairCosmetics(cat, loadout.cosmetics, { faction: loadout.faction, owned });
-  if (r.dropped.length === 0) return false;
+  const renamed = Object.keys(loadout.cosmetics).some((k) => currentCosmeticSlot(k) !== k);   // [C177] old slot keys
+  if (r.dropped.length === 0 && !renamed) return false;
   if (r.cosmetics) loadout.cosmetics = r.cosmetics; else delete loadout.cosmetics;
   return true;
 }

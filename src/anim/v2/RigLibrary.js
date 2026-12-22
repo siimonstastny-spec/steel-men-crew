@@ -131,9 +131,9 @@ export class RigLibrary {
     return prep;
   }
 
-  /** rules.anim.rig.<set>.<kind> ({ mount, melee, recoil, gait }) or null */
+  /** rules.anim.rig.<set>.<kind> ({ mount, melee, recoil, gait }), [C181] else ANIM_RIG.extraRig (new parts), or null */
   rigData(set, kind) {
-    return (set && this.rules.rig?.[set]?.[kind]) || null;
+    return (set && (this.rules.rig?.[set]?.[kind] ?? ANIM_RIG.extraRig[set]?.[kind])) || null;
   }
 
   /** Gait of a legs set: anim.json gaits.<g> (clip names) + rules.anim.gaits.<g> (balance) */

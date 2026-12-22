@@ -545,6 +545,37 @@ export const COCKPIT_MASK_SCREENS = {
 };
 
 /**
+ * [C164] World directions on the heading indicator of every HUD level. sides = i18n keys arena.hud.compass.<side>, from
+ * north clockwise in equal steps (even index = main side, odd = between two of them). North = the negative z axis (view
+ * yaw 0), east = +x, on every map and for both teams (the same as config/maps.js edges `north` nz -1 / `east` nx 1).
+ * capShare = height of a capital letter as a share of the font size (canvas fonts of COCKPIT_GLASS).
+ * panel = level full: the side the torso faces, at the right of the torso / legs panel (CSS px at scale 1; it fits beside
+ * the twist bar, ARENA_HUD.twistIndicatorPx in fit.tcWidthPx). Glass tapes: `tape.compass` of each variant.
+ */
+export const HUD_COMPASS = Object.freeze({
+  sides: Object.freeze(['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw']),
+  capShare: 0.7,
+  panel: Object.freeze({ fontPx: 18, rightPx: 10, minorOpacity: 0.75 }),
+});
+
+/**
+ * [C172] Durability row of an arm shield in that arm's readout (every mode and HUD level): a bar with its text inside
+ * ("shield", "shield broken" in the warning colour until the mech is restored). Shown only for a mount with shieldHp.
+ * steps = the stored HP share is shown in this many steps (repaint / DOM write only when the step changes).
+ * glass = levels light / clear (GlassHud.drawArmShield; drawing units at text factor 1, the whole row grows with the text
+ * factor): w x h of the bar, size = font, padX = text to the bar's ends, baseShare = baseline below the bar's middle as a
+ * share of the font, fillAlpha = opacity of the filled part (the text lies on it), squeeze = the narrowest the text may
+ * be drawn (share of its width; dev/hud-levels.js), head = bright end of the Mercury beam. Its place = `weapons.shieldDy`
+ * of each variant (below weapons.y, under the arm's readiness bar); hudFit.glassArmBox reserves the row.
+ * panel = level full (.smc-arm-shield in the arm status box; CSS px at scale 1), its height = ARENA_HUD.fit.crossArmShieldPx.
+ */
+export const HUD_ARM_SHIELD = Object.freeze({
+  steps: 100,
+  glass: Object.freeze({ w: 150, h: 21, size: 18, padX: 4, baseShare: 0.35, fillAlpha: 0.45, squeeze: 0.8, head: 4 }),
+  panel: Object.freeze({ fontPx: 10, marginTopPx: 1, color: '#a8d8ff', fillOpacity: 0.5, brokenColor: '#ff8a6a' }),
+});
+
+/**
  * [C32] HUD on the glass (levels light / clear, src/view/cockpit/GlassHud.js): the binding layout of drawings A / T
  * (docs/cockpit-concepts/earth/index.html, functions glassHud / ctlRing). Units of the drawing: the view height = 1000,
  * x either a share of the width (`*W`) or units from the centre (`*C`). One canvas over the view, redrawn only when a
@@ -569,8 +600,13 @@ export const COCKPIT_GLASS = {
   // heading tape: legs direction (triangle) under a compass tape that turns with the torso
   // avoidGap: Defense mode - the tape starts this far below the Defense panel when the panel reaches lower than y
   // avoidRemeasure: [C37] the Defense panel is measured again this many updates after a reset (its layout is final then)
-  tape: { y: 165, halfC: 240, ticks: 13, tickDeg: 10, major: 3, tickShort: 8, tickLong: 16, markerY: 190, markerW: 9, markerH: 12, avoidGap: 20,
-    avoidRemeasure: 3 },
+  // compass: [C164] letters of the world directions (HUD_COMPASS) sliding with the tape: size / minorSize = main sides /
+  // sides between (grow with the text factor), minorAlpha = opacity of the latter, above = over the line (else under it),
+  // gap = line to the letters' near edge, half = half width of the widest letters, fade = they fade out over this
+  // distance before touching the tape's end (hudFit.glassTapeBox holds their height).
+  // avoidGap 20 -> 38: the letters over the line stay under the Defense panel at HUD 140 % ((gap + capital + rim) x 1.4)
+  tape: { y: 165, halfC: 240, ticks: 13, tickDeg: 10, major: 3, tickShort: 8, tickLong: 16, markerY: 190, markerW: 9, markerH: 12, avoidGap: 38,
+    avoidRemeasure: 3, compass: { size: 24, minorSize: 20, minorAlpha: 0.75, above: true, gap: 6, half: 16, fade: 36 } },
   // heat (left, hot colour) and shield (right, glow colour): curved rail + 8 segments from the bottom up
   heat: { xW: 0.1, bulgeW: 0.025, segOffW: 0.01, top: 330, bottom: 640, segX: 4, segW: 26, segH: 20, segStep: 34, segBottom: 600, segs: 8, labelY: 675 },
   energyTri: { xW: 0.2, y: 585, size: 90, labelY: 650, knob: 0.1, dot: 0.07, hitPad: 0.3,
@@ -581,7 +617,7 @@ export const COCKPIT_GLASS = {
   energyIcon: { line: 0.1, rim: 0.08 },
   sonar: { xW: 0.8, y: 575, r: 70, inner: 0.55, ring1: 1.18, ring2: 1.36, dot: 0.08, missileDot: 0.05, dash: [4, 6], dimAlpha: 0.45 },
   schematic: { xW: 0.8, dxC: -125, y: 585, size: 80 },
-  weapons: { y: 795, dxW: 0.14, barW: 90, barH: 5, barGap: 12 },
+  weapons: { y: 795, dxW: 0.14, barW: 90, barH: 5, barGap: 12, shieldDy: 23 },   // shieldDy: [C172] HUD_ARM_SHIELD row
   lock: { size: 46, corner: 14, labelGap: 10, width: 3, armingAlpha: 0.6 },   // armingAlpha: while the lock builds up
   steps: 40,                     // bars / tape quantised to this many steps (fewer repaints)
   degPerTurn: 360,
@@ -806,7 +842,9 @@ export const COCKPIT_GLASS_VENUS = {
   pink: '#ff7ad9',
   opacity: 0.92,
   tape: { y: 172, R: 1400, arcDeg: 10, ticks: 11, tickDeg: 10, major: 3, tickShort: 8, tickLong: 16, markerDy: 21,
-    markerS: 9, avoidGap: 20, avoidRemeasure: 3 },
+    // [C164] letters over the arc (ticks and legs marker are under it); only +-50 deg visible: a shorter fade
+    markerS: 9, avoidGap: 38, avoidRemeasure: 3,
+    compass: { size: 24, minorSize: 20, minorAlpha: 0.75, above: true, gap: 6, half: 16, fade: 20 } },
   heat: { xW: 0.1, bulge: 16, pillW: 28, pillH: 16, bottom: 600, step: 36, segs: 8, labelY: 675 },
   shield: { xW: 0.9, y: 485, r: 260, width: 10, arcs: [[10, 27], [-8, 8], [-27, -10]], labelY: 675 },   // bottom up
   shieldSegs: 3,
@@ -824,7 +862,7 @@ export const COCKPIT_GLASS_VENUS = {
   camo: { xW: 0.8, dxC: -90, y: 572, dash: [5, 5], width: 2.5, labelY: 648 },
   sonar: { xW: 0.8, dxC: 62, y: 572, r: 60, inner: 0.55, wedge: [-60, -105], wedgeAlpha: 0.22, dimAlpha: 0.45,
     dot: 0.08, missileDot: 0.05, dash: [], ring1: 1, ring2: 1 },
-  weapons: { y: 785, dxW: 0.14, pills: 6, pillW: 14, pillH: 10, pillGap: 6, pillDy: 13 },
+  weapons: { y: 785, dxW: 0.14, pills: 6, pillW: 14, pillH: 10, pillGap: 6, pillDy: 13, shieldDy: 29 },   // shieldDy: [C172]
   lock: { size: 44, labelGap: 12, width: 3, armingAlpha: 0.6, corner: 0 },
 };
 
@@ -982,7 +1020,9 @@ export const COCKPIT_GLASS_MERCURY = {
   opacity: 0.92,
   tape: { y: 150, halfC: 306, ticks: 19, tickDeg: 10, major: 3, tickShort: 9, tickLong: 18, chamfer: 12,
     pointerW: 10, pointerH: 12, pointerDy: 18, headingDy: 26, headingSize: 18, markerDy: 30, markerS: 7,
-    avoidGap: 66, avoidRemeasure: 3 },
+    // [C164] letters under the legs marker (markerDy + markerS + rim): the pointer and the degrees are over the line
+    avoidGap: 66, avoidRemeasure: 3,
+    compass: { size: 24, minorSize: 20, minorAlpha: 0.75, above: false, gap: 40, half: 16, fade: 36 } },
   heat: { xW: 0.07, w: 64, h: 12, slant: 8, top: 300, step: 27, segs: 9, labelDx: 28, labelY: 560 },
   shieldSegs: 9,
   prism: { xW: 0.2, dxC: -80, y: 592, s: 46, fillAlpha: 0.12, line: 3, beam: 3, centre: 9, knob: 8, fullShare: 0.6,
@@ -995,7 +1035,7 @@ export const COCKPIT_GLASS_MERCURY = {
   sonar: { xW: 0.8, dxC: 64, y: 572, r: 58, inner: 0.5, innerAlpha: 0.45, crossAlpha: 0.3, wedgeAlpha: 0.22, dimAlpha: 0.45,
     dot: 0.1, missileDot: 0.06, dash: [], ring1: 1, ring2: 1 },
   weapons: { y: 785, dxW: 0.14, barW: 160, barH: 8, barDy: 13, headW: 14, headH: 16, headInset: 4, dots: 6, dotW: 12, dotH: 8.4,
-    dotSpan: 120, dotDy: 45 },
+    dotSpan: 120, dotDy: 45, shieldDy: 31 },   // shieldDy: [C172] in the place of the dots (a shield arm has no magazine)
   lock: { size: 40, labelGap: 14, width: 4, innerWidth: 3, innerAlpha: 0.7, armingAlpha: 0.6, corner: 0, chevronH: 0.8,
     chevronOut: 1.45, innerGap: 16, innerH: 0.45, innerOut: 12, diamond: 15 },
 };
@@ -1177,7 +1217,9 @@ export const COCKPIT_GLASS_MARS = {
   target: '#ffd23a',
   opacity: 0.92,
   tape: { y: 210, halfC: 288, ticks: 17, tickDeg: 7.5, major: 4, tickW: 4, tickH: 9, majorW: 8, majorH: 16, markerW: 18,
-    markerH: 14, markerDy: 22, avoidGap: 42, avoidRemeasure: 3 },
+    // [C164] letters under the long ticks (majorH + rim): the legs marker is over the line
+    markerH: 14, markerDy: 22, avoidGap: 42, avoidRemeasure: 3,
+    compass: { size: 24, minorSize: 20, minorAlpha: 0.75, above: false, gap: 21, half: 16, fade: 36 } },
   heat: { xW: 0.07, w: 40, h: 20, step: 26, top: 330, segs: 9, labelDx: 20, labelY: 590 },
   shieldSegs: 9,
   tri: { xW: 0.2, dxC: -84, y: 592, s: 44, fillAlpha: 0.12, line: 4, rivet: 10, knob: 9, dot: 6, labelY: 665, labelSize: 17,
@@ -1192,7 +1234,8 @@ export const COCKPIT_GLASS_MARS = {
     ring1: 1, ring2: 1 },
   weapons: { y: 788, dxW: 0.14, digitDx: -48, digitW: 22, digitH: 32, digitStep: 24, digitSize: 24, digitDy: 25,
     labelDy: -8, labelSize: 17, ringDx: 70, ringDy: 16, ringR: 18, ringWidth: 5, blocks: 5, blockS: 20, blockStep: 26,
-    blockDx: -62, blockDy: 12, blockLabelDy: -3, digitFill: '#0d0807', digitStroke: '#6d7072', digitStrokeWidth: 2 },
+    blockDx: -62, blockDy: 12, blockLabelDy: -3, digitFill: '#0d0807', digitStroke: '#6d7072', digitStrokeWidth: 2,
+    shieldDy: 39 },   // [C172] HUD_ARM_SHIELD row under the blocks
   lock: { size: 44, tick: 14, width: 3.5, tickWidth: 4, arcInset: 9, arcDeg: 60, arcWidth: 2, dash: [5, 5], labelGap: 20,
     armingAlpha: 0.6, corner: 0, rangeStepM: 5 },
 };

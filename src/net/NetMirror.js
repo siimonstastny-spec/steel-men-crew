@@ -20,7 +20,7 @@
 
 import { ArenaSim, PHASE, RESULT } from '../sim/ArenaSim.js';
 import { EV, EV_FLAG } from '../sim/events.js';
-import { auxWeaponOf } from '../sim/auxWeapons.js';   // [C85 fix] predicted slot shots
+import { AUX_KIND, auxWeaponOf } from '../sim/auxWeapons.js';   // [C85 fix] predicted slot shots
 import { seedFrom } from '../sim/Rng.js';
 import { MONSTER_STATE, pinJitter } from '../sim/monsters.js';
 import { stepMonsterPose, followCycle } from '../sim/monsterPose.js';   // [C157] weak spots on the moving body
@@ -38,8 +38,9 @@ import { mirrorStructures } from '../sim/structures.js';     // [C74] structures
 import { mirrorUpgrades } from '../sim/upgrades.js';         // [C78] own upgrade levels, levels open
 import { createInterpState } from './ClientSession.js';
 import { ClientPredictor, auxShotIndex, auxSlotOfShot } from './ClientPredictor.js';
-import { applyAuxSlots, applyMechExtras, applyActive, quantizeCommand } from './protocol.js';
+import { applyAuxSlots, applyMechExtras, applyActive, applyParts, quantizeCommand } from './protocol.js';
 import { NET_PREDICT } from '../config/net.js';
+import { ShotOrigins } from './shotOrigin.js';   // [C168]
 
 const mirrorPace = { speedMul: 1, coolMul: 1 };   // [C134] huntPace scratch (no allocation per snapshot)
 const mirrorJit = { yaw: 0, pitch: 0 };           // [C157] pinJitter scratch
@@ -60,6 +61,7 @@ export class NetMirror {
     this.#bindPlayer();
     this.myTeam = sim.player.team;
     this.interp = createInterpState();
+    this.origins = new ShotOrigins(sim);   // [C168] p.sx / p.sz / p.fx of the mirrored projectiles
     // [C57] read-only clock of the other mechs' drawn state for the view (MechsView -> ArmTracker): drawnTick = render
     // clock in ticks, sampleTick = tick of the snapshot their arms come from. sim.tick is the NEWEST snapshot's tick and
     // mirror.alpha the own prediction's clock - neither fits the interpolated (older) mechs.
@@ -71,7 +73,7 @@ export class NetMirror {
     this.seq = -1;
     this.alpha = 0;
     this.onEvent = (e) => this.#pushEvent(e);   // bound once: drainEvents runs every frame
-    this.onShot = (arm, tick, x, y, z) => this.#pushShot(arm, tick, x, y, z);
+    this.onShot = (arm, tick, x, y, z, barrel) => this.#pushShot(arm, tick, x, y, z, barrel);
     // predicted shots waiting for the host's FIRE (arm, command tick, age in s)
     const q = NET_PREDICT.shotQueue;
     this.pendArm = new Int8Array(q);
@@ -403,22 +405,27 @@ export class NetMirror {
   #applyProjectiles(interp) {
     const pool = this.sim.projectiles;
     const n = Math.min(interp.projCount, pool.list.length);
+    const mechs = Math.min(this.sim.mechs.length, interp.mechCount);
+    this.origins.keep();   // [C168] before the records are overwritten
     for (let i = 0; i < n; i++) {
       const s = interp.projectiles[i];
       const p = pool.list[i];
       p.x = p.px = s.x; p.y = p.py = s.y; p.z = p.pz = s.z;
       p.vx = s.vx; p.vy = s.vy; p.vz = s.vz;
       p.kind = s.kind; p.owner = s.owner; p.team = s.team; p.id = s.id;
+      p.style = s.style;   // [C180] drone / plasma ball
       p.life = 1; p.target = -1;
+      // [C168] fired from where and with what (view: the barrel of a young shot); the owner as drawn at the render clock
+      this.origins.apply(p, i, p.owner >= 0 && p.owner < mechs ? interp.mechs[p.owner] : null);
     }
     pool.count = n;
   }
 
   /** A predicted own shot -> FIRE event now + a pending record for the host's confirmation */
-  #pushShot(arm, tick, x, y, z) {
+  #pushShot(arm, tick, x, y, z, barrel) {   // [C180] barrel = muzzle of a double cannon / place in a drone salvo
     const slot = auxSlotOfShot(arm);   // [C85 fix] < 0 = an arm; else a torso / legs slot shot -> AUX_FIRE
-    const e = slot < 0 ? this.sim.events.push(EV.FIRE, arm, this.me, 0, x, y, z)
-      : this.sim.events.push(EV.AUX_FIRE, slot, this.me, 0, x, y, z);
+    const e = slot < 0 ? this.sim.events.push(EV.FIRE, arm, this.me, barrel, x, y, z)
+      : this.sim.events.push(EV.AUX_FIRE, slot, this.me, auxWeaponOf(this.sim.player, slot)?.behavior === AUX_KIND.DRONE ? barrel : 0, x, y, z);
     if (!e) return false;   // buffer full: next frame
     if (slot >= 0) {   // c / u / v (ray end, flight time): only the host's event knows them
       e.d = auxWeaponOf(this.sim.player, slot)?.behavior ?? 0;
@@ -534,4 +541,5 @@ function applyDiscrete(s, m) {
   applyMechExtras(s, m);
   applyAuxSlots(s, m);   // [C85] torso / legs slots (HUD: ammo, cooldown, volley; view: firedTick)
   applyActive(s, m);     // [C86] height, running jump / charge, cloak (view, HUD; the own mech: the predictor's after)
+  applyParts(s, m);      // [C180] reactor heat, beam ramp, harpoon, muzzle of a double cannon
 }

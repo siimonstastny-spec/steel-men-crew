@@ -17,9 +17,12 @@ export const MOVE = Object.freeze({ NONE: 0, BITE: 1, RANGED: 2, HOLD: 3, SIG: 4
 /** Key in anim / monsterPoseData.js per MOVE */
 export const MOVE_KEYS = Object.freeze(['', 'bite', 'ranged', 'hold', 'sig', 'death']);
 /** Channels of a key beside the bones: low = the body lowered (share of the hip height; death: 1 = lying), fwd = moved ahead
- *  (unit), limp = neck / tail / arms give way (death), spread = the legs slide apart (death) */
-export const MOVE_EXTRA = Object.freeze(['low', 'fwd', 'limp', 'spread']);
-export const EX = Object.freeze({ LOW: 0, FWD: 1, LIMP: 2, SPREAD: 3 });
+ *  (unit), limp = neck / tail / arms give way (death), spread = the legs slide apart (death); [C162] jointed legs only: hop = the
+ *  whole monster over the ground, its feet let go of it, ahead = ... and that far ahead of its place, feet and all (unit; may
+ *  change only while it is in the air); swell = the sac this share bigger about its joint (view only: a weak spot on it keeps its size) */
+export const MOVE_EXTRA = Object.freeze(['low', 'fwd', 'limp', 'spread', 'hop', 'ahead', 'swell',
+  'whip']);   // the right (> 0) / left (< 0) chain stretches out along its forearm (view only: src/view/monsterChains.js)
+export const EX = Object.freeze({ LOW: 0, FWD: 1, LIMP: 2, SPREAD: 3, HOP: 4, AHEAD: 5, SWELL: 6, WHIP: 7 });
 
 const FADE_SECONDS = 0.22;       // a move that was cut short (or ends in a pose) goes back to rest over this
 const HOLD_IN_SECONDS = 0.18;    // the pose of holding a mech comes in over this
@@ -117,6 +120,9 @@ export function compileMoves(anim, ix) {
     compileTrack(anim.sig, ix), compileTrack(anim.death, ix)];
   return out.some((t) => t !== null) ? out : null;
 }
+
+/** [C162] Does any track of `moves` (compileMoves) lift the monster off the ground? */
+export const hasHop = (moves) => moves !== null && moves.some((t) => t !== null && t.ch.includes(-1 - EX.HOP));
 
 const part = (since, len) => (since < 0 ? 1 : clamp(since / Math.max(1e-3, len), 0, 1));
 /** Time in the track `sig` of phase `sig`, `since` s after it began (< 0 = unknown: its end); g = type.sig; -1 = no pose */

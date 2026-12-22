@@ -20,8 +20,16 @@ export const CAMPAIGN_RADIO = Object.freeze({
   textPx: 15,                   // subtitle font size at subtitleSize 'medium' (x CAMPAIGN_SUBTITLE_SCALE)
   namePx: 11,                   // speaker name font size (x the same scale)
   // Placement: bottom centre, above the touch controls' height and below the crosshair (never over the screen centre).
+  // [C172 radio] In the mission HUD the window takes the free band nearest to bottomShare that keeps clear (gapPx) of the
+  // crosshair group, arm readouts (+ arm shield rows), torso / legs rows and touch buttons, and also of the glass sides /
+  // the HUD panels when it can; when its width finds none, it tries narrower / wider ones (widthStepPx, minWidthPx .. the
+  // view). hudFit.placeRadio from the HUD's layout; Radio measures its window at each message and HUD layout change.
+  // bottomShare alone (CSS) only until the HUD has laid itself out, and for the cutscene placement.
   bottomShare: 0.17,            // share of the view height from the bottom edge (plus the safe area)
-  widthShare: 0.46,             // share of the view width at most
+  gapPx: 6,                     // px kept from the HUD parts
+  widthStepPx: 40,
+  minWidthPx: 240,
+  widthShare: 0.46,             // share of the view width (the normal width; [C172 radio] the HUD placement may change it)
   maxWidthPx: 560,
   zIndex: 6,                    // inside the arena root: above the HUD layer, below pause / boot overlays
   accent: '#c9ced3',            // frame line colour (the HUD's bar colour; a faction hue may be passed as `accent`)

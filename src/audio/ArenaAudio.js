@@ -35,17 +35,20 @@
 // every monster voice, lower on weak graphics via effectCount, a boss wins, nearer wins), per-monster gaps (hurt, wind-up,
 // idle growl). Water: a mech's step in the shallows = water.step, a jump / knock-down into them and a monster landing /
 // dying there = water.splash. The beam loop is a file now (data/sounds.json "loops" picks the loop sound of a channel).
+// Block C171: the jets of flying jetpack mechs (JetLoops.js) = one loop at the listener + a few spatial ones; a sound's
+// "loopFade" makes a seamless loop of a plain recording when it loads (once, in the shared cache).
 import { ARENA_AUDIO, AUDIO_DEFAULTS, AUDIO_ROOT_URL, DEFENSE_AUDIO, DEFENSE_VIEW, ANNOUNCER } from '../config.js';
-import { EV, EV_FLAG, SURFACE } from '../sim/events.js';
+import { EV, EV_FLAG, HARPOON_PHASE, SURFACE } from '../sim/events.js';
 import { RESULT } from '../sim/match.js';
 import { WEAPON_KIND } from '../sim/world.js';
 import { buildSynth } from './synth.js';
 import { openPortalMask, newlyOpened } from '../view/portalState.js';
 import { barrierIndexAt, insideWater } from '../sim/barriers.js';   // [C68] a shot ending on a light barrier; [C116] shallows (read only)
 import { effectCount } from '../core/Graphics.js';   // [C116] weak graphics / phone: fewer monster voices at once
-import { ACT_KIND, ACT_MOVE } from '../sim/activeAbilities.js';   // [C86]
+import { ACT_KIND, ACT_MOVE, hiddenFrom } from '../sim/activeAbilities.js';   // [C86], [C182] hiddenFrom
 import { PIN_RELEASE, HUNT_HOOK } from '../sim/monsters.js';   // [C109] no getting-up sound when the held mech died; [C116] hold bites
 import { ACTIVE_SOUND } from '../config.js';   // [C86] active abilities: existing sounds
+import { JetLoops, seamlessBuffer } from './JetLoops.js';   // [C171]
 
 const BARRIER_SOUND = 'impact.energy';   // [C68] data/sounds.json id of a hit on a light barrier (the shield hit sound)
 // data/sounds.json ids of a hit on a mech / target; BEAM events come every tick, the sizzle's minIntervalMs spaces them out
@@ -61,6 +64,12 @@ const PIN_SOUNDS = Object.freeze({ down: 'monster.land', downGain: 0.9, crunch: 
   up: 'servo.kick', upGain: 1, heightM: 1.5 });
 // [C116] water (data/sounds.json ids): a mech's step in the shallows instead of "step", a jump / knock-down into them
 const WATER_SOUNDS = Object.freeze({ step: 'water.step', splash: 'water.splash', heightM: 0 });   // heightM = the water surface
+// [C182] parts of C180 (data/sounds.json ids; volumes there, gains here only for the borrowed one): the stomp + a crunch of
+// metal, the blink, the harpoon's shot and its bite. heightM = m over the feet of the stomp / blink point.
+// A network client hears its own stomp from the predicted AUX_FIRE (weaponSounds.byId of the stomp legs = the same sound id in the
+// same rate-limit slot), so the host's EV.STOMP a moment later is dropped by the sound's minIntervalMs
+const PART_SOUNDS = Object.freeze({ stomp: 'stomp', crunch: 'impact.metal', crunchGain: 1, blink: 'blink',
+  harpoonShot: 'harpoon.shot', harpoonHit: 'harpoon.hit', heightM: 2 });
 
 const bufferCache = new Map();   // url -> Promise<AudioBuffer | null> (decoded once, shared by every ArenaAudio)
 const voiceBuffers = new Map();  // [C59] url -> decoded voice AudioBuffer (filled when its loadBuffer job resolves)
@@ -106,19 +115,49 @@ function loadBuffer(ctx, url) {
   return job;
 }
 
+/** [C171] The file as a seamless loop: its last `fade` s mixed into its start (once, cached like the file itself) */
+function loadLoop(ctx, url, fade) {
+  const key = `${url}#loop=${fade}`;
+  let job = bufferCache.get(key);
+  if (!job) {
+    job = loadBuffer(ctx, url).then((b) => {
+      if (!b) bufferCache.delete(key);   // failed: tried again by the next ArenaAudio, as the file is
+      return b && seamlessBuffer(ctx, b, fade);
+    });
+    bufferCache.set(key, job);
+  }
+  return job;
+}
+
+function makeFilter(ctx) {
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.Q.value = ARENA_AUDIO.filterQ;
+  return filter;
+}
+
+function makePanner(ctx, refDistance) {
+  const panner = ctx.createPanner();
+  panner.panningModel = ARENA_AUDIO.panner.model;
+  panner.distanceModel = ARENA_AUDIO.panner.distanceModel;
+  panner.refDistance = refDistance;
+  panner.rolloffFactor = ARENA_AUDIO.panner.rolloff;
+  panner.maxDistance = ARENA_AUDIO.panner.maxDistance;
+  return panner;
+}
+
+/** Low-pass (Hz) of a sound `dist` m away: the air dulls it towards the end of its range */
+function airHz(dist, range) {
+  const air = ARENA_AUDIO.airAbsorption;
+  return air.nearHz + (air.farHz - air.nearHz) * Math.min(1, dist / range);
+}
+
 /** One pre-made node chain of the one-shot pool */
 class Voice {
   constructor(ctx, bus) {
     this.gain = ctx.createGain();
-    this.filter = ctx.createBiquadFilter();
-    this.filter.type = 'lowpass';
-    this.filter.Q.value = ARENA_AUDIO.filterQ;
-    this.panner = ctx.createPanner();
-    this.panner.panningModel = ARENA_AUDIO.panner.model;
-    this.panner.distanceModel = ARENA_AUDIO.panner.distanceModel;
-    this.panner.refDistance = ARENA_AUDIO.panner.refDistance;
-    this.panner.rolloffFactor = ARENA_AUDIO.panner.rolloff;
-    this.panner.maxDistance = ARENA_AUDIO.panner.maxDistance;
+    this.filter = makeFilter(ctx);
+    this.panner = makePanner(ctx, ARENA_AUDIO.panner.refDistance);
     this.gain.connect(this.filter);
     this.filter.connect(this.panner);
     this.panner.connect(bus);
@@ -136,23 +175,39 @@ class Voice {
   }
 }
 
-/** A looping procedural sound with a volume ramp; the source runs only while it is (or just was) audible */
-class LoopChannel {
-  constructor(ctx, bus, buffer, baseGain) {
+/**
+ * A looping sound with a volume ramp; the source runs only while it is (or just was) audible. At the listener, or with
+ * `spatial` [C171] = { range, refDistance } at a point of the world (place()). Exported for dev/sounds-test.js.
+ */
+export class LoopChannel {
+  constructor(ctx, bus, buffer, baseGain, spatial = null) {
     this.ctx = ctx;
     this.buffer = buffer;
     this.baseGain = baseGain;
     this.gain = ctx.createGain();
     this.gain.gain.value = 0;
-    this.gain.connect(bus);
+    this.range = spatial ? spatial.range : Infinity;
+    this.filter = spatial ? makeFilter(ctx) : null;
+    this.panner = spatial ? makePanner(ctx, spatial.refDistance) : null;
+    if (spatial) {
+      this.gain.connect(this.filter);
+      this.filter.connect(this.panner);
+      this.panner.connect(bus);
+    } else this.gain.connect(bus);
     this.source = null;
     this.level = 0;        // requested level (0 = silent)
     this.rate = 1;
     this.stopAt = 0;       // the silent source is stopped after this context time
   }
 
-  /** level 0..1 (x the sound's gain), rate = playback rate (loops with a pitch, e.g. servo) */
-  set(level, rate = 1) {
+  /** [C171] A spatial loop's point in the world, `dist` m from the listener */
+  place(x, y, z, dist) {
+    this.filter.frequency.value = airHz(dist, this.range);
+    setPosition(this.panner, x, y, z);
+  }
+
+  /** level 0..1 (x the sound's gain), rate = playback rate (loops with a pitch, e.g. servo), tau = s of the change [C171] */
+  set(level, rate = 1, tau = ARENA_AUDIO.rampTau) {
     const now = this.ctx.currentTime;
     if (level > 0 && !this.source) {
       this.source = this.ctx.createBufferSource();
@@ -163,12 +218,12 @@ class LoopChannel {
       this.rate = 1;
     }
     if (this.source && rate !== this.rate) {
-      this.source.playbackRate.setTargetAtTime(rate, now, ARENA_AUDIO.rampTau);
+      this.source.playbackRate.setTargetAtTime(rate, now, tau);
       this.rate = rate;
     }
     if (level !== this.level) {
-      this.gain.gain.setTargetAtTime(level * this.baseGain, now, ARENA_AUDIO.rampTau);
-      if (level === 0) this.stopAt = now + ARENA_AUDIO.rampTau * 8;
+      this.gain.gain.setTargetAtTime(level * this.baseGain, now, tau);
+      if (level === 0) this.stopAt = now + tau * 8;
       this.level = level;
     }
   }
@@ -185,6 +240,8 @@ class LoopChannel {
   dispose() {
     if (this.source) { try { this.source.stop(); } catch { /* not started */ } this.source.disconnect(); this.source = null; }
     this.gain.disconnect();
+    this.filter?.disconnect();
+    this.panner?.disconnect();
   }
 }
 
@@ -198,6 +255,7 @@ export class ArenaAudio {
   #pools = { effects: [], ui: [], alerts: [] };
   #sounds = new Map();           // id -> sound
   #loops = {};                   // name -> LoopChannel (after load)
+  #jets = null;                  // [C171] JetLoops: drives loops.jetpack (own mech) and its own spatial channels
   #def = null;
   #surface = [];                 // SURFACE value -> sound
   #named = [];                   // event type -> { sound, lock, owner, ownOnly } for the C4 events that exist
@@ -467,6 +525,7 @@ export class ArenaAudio {
     this.#updatePlayer(sim);
     this.#updateSteps(sim);
     this.#updateShields(sim);   // [C108]
+    this.#jets?.update(sim, this.#lx, this.#ly, this.#lz);   // [C171]
     if (sim.monsters) this.#updateMonsterSteps(sim);   // [C25]
     const portals = sim.world?.defense?.portals;
     if (portals) {   // [C25] a portal opened (change of the open portals): one call heard everywhere
@@ -479,6 +538,7 @@ export class ArenaAudio {
     if (p && p.alive && p.work > 0) this.#playId(DEFENSE_AUDIO.build.work, 0, 0, 0, 1, 0, true);
     const now = this.#ctx.currentTime;
     for (const name in this.#loops) this.#loops[name].idle(now);
+    this.#jets?.idle(now);   // [C171]
   }
 
   /** A menu / interface sound by id ('click', 'hover', 'open', 'error', 'select', 'confirm') */
@@ -507,6 +567,7 @@ export class ArenaAudio {
     if (this.#ctx && !this.#disposed) this.#stopVoice();   // [C59] a scheduled / playing voice (e.g. Victory) must not play on in the menu
     if (!this.#isReady) return;
     for (const name in this.#loops) this.#loops[name].set(0);
+    this.#jets?.silence();   // [C171]
     this.#lock = 0;
     this.#kickArmed = true;
     this.#stepTimer.fill(0);
@@ -566,6 +627,8 @@ export class ArenaAudio {
     this.#disposed = true;
     this.#stepless = null;   // [C84] the closure holds the view
     clearTimeout(this.#suspendTimer);
+    this.#jets?.dispose();   // [C171]
+    this.#jets = null;
     for (const name in this.#loops) this.#loops[name].dispose();
     this.#loops = {};
     if (activeAudio === this) activeAudio = null;   // [C59]
@@ -654,7 +717,10 @@ export class ArenaAudio {
       if (buffer) sound.buffers.push(buffer);
     } else {
       const base = d.root ? new URL(d.root, AUDIO_ROOT_URL) : root;   // [C116] own folder (sounds/crew/sfx/...) instead of "root"
-      const list = await Promise.all((d.files ?? []).map((f) => loadBuffer(this.#ctx, new URL(f, base).href)));
+      const list = await Promise.all((d.files ?? []).map((f) => {
+        const url = new URL(f, base).href;
+        return d.loop && d.loopFade > 0 ? loadLoop(this.#ctx, url, d.loopFade) : loadBuffer(this.#ctx, url);   // [C171]
+      }));
       for (const b of list) if (b) sound.buffers.push(b);
     }
     if (this.#disposed) return;
@@ -667,10 +733,16 @@ export class ArenaAudio {
     const bus = this.#buses.effects;
     for (const [name, key] of Object.entries({
       servo: 'loop.servo', alarmOverheat: 'loop.alarm.overheat', alarmHeat: 'loop.alarm.heat',
-      lockSearch: 'loop.lock.search', lockOn: 'loop.lock.on', laser: 'loop.laser',
+      lockSearch: 'loop.lock.search', lockOn: 'loop.lock.on', laser: 'loop.laser', jetpack: 'loop.jetpack',
     })) {
       const s = this.#sounds.get(def.loops?.[name] ?? key);   // [C116] data/sounds.json "loops" may point a loop elsewhere
       if (s) this.#loops[name] = new LoopChannel(this.#ctx, bus, s.buffers[0], s.gain);
+    }
+    const jet = this.#sounds.get(def.loops?.jetpack ?? 'loop.jetpack');   // [C171] others' jets: the same sound in the world
+    if (jet) {
+      const others = [];
+      for (let i = 0; i < ACTIVE_SOUND.jet.others; i++) others.push(new LoopChannel(this.#ctx, bus, jet.buffers[0], jet.gain, jet));
+      this.#jets = new JetLoops(this.#loops.jetpack, others);
     }
     for (const [name, id] of Object.entries(def.surfaces ?? {})) {
       if (name in SURFACE && this.#sounds.has(id)) this.#surface[SURFACE[name]] = this.#sounds.get(id);
@@ -766,8 +838,7 @@ export class ArenaAudio {
     } else sound.next = (sound.next + 1) % n;
     const rate = sound.rate * rateMul * (1 + sound.pitchVar * (Math.random() * 2 - 1));
     voice.gain.gain.setValueAtTime(sound.gain * gainMul, startAt);
-    const air = ARENA_AUDIO.airAbsorption;
-    voice.filter.frequency.value = sound.lowpass > 0 ? sound.lowpass : air.nearHz + (air.farHz - air.nearHz) * Math.min(1, dist / sound.range);
+    voice.filter.frequency.value = sound.lowpass > 0 ? sound.lowpass : airHz(dist, sound.range);
     voice.panner.refDistance = sound.refDistance * refMul;   // pooled voice: set on every play (refMul = monster size class)
     setPosition(voice.panner, x, y, z);
     const source = ctx.createBufferSource();
@@ -860,7 +931,8 @@ export class ArenaAudio {
       // [C86] active abilities (src/config/activeAbilities.js ACTIVE_SOUND: existing sounds, no new files)
       case EV.ACTIVE_START: {
         const S = ACTIVE_SOUND;
-        if (e.c !== ACT_KIND.CLOAK) this.#playId(S.thrust, e.x, e.y, e.z, S.thrustVolume, e.a % turretSlot, e.a === me);
+        const volume = e.c === ACT_KIND.FLIGHT ? S.flightThrustVolume : S.thrustVolume;   // [C171] + the jet loop
+        if (e.c !== ACT_KIND.CLOAK) this.#playId(S.thrust, e.x, e.y, e.z, volume, e.a % turretSlot, e.a === me);
         break;
       }
       case EV.ACTIVE_END:
@@ -878,6 +950,24 @@ export class ArenaAudio {
         if (sim.mechs[e.a] && sim.mechs[e.a].team === sim.mechs[me]?.team) {
           this.#playId(ACTIVE_SOUND.cloak, e.x, e.y, e.z, ACTIVE_SOUND.cloakVolume, worldSlot, e.a === me);
         }
+        break;
+      // [C182] stomp legs, phase legs, harpoon torso (C180)
+      case EV.STOMP: {
+        const own = e.a === me;
+        const y = e.y + PART_SOUNDS.heightM;
+        const heard = this.#playId(PART_SOUNDS.stomp, e.x, y, e.z, 1, e.a % turretSlot, own);
+        if (heard) this.#playId(PART_SOUNDS.crunch, e.x, y, e.z, PART_SOUNDS.crunchGain, e.a % turretSlot, own);
+        break;
+      }
+      case EV.BLINK: {   // where it came out (u, c, v); a hidden enemy stays silent, as its flash stays unseen
+        const m = sim.mechs[e.a];
+        if (m && hiddenFrom(m, sim.mechs[me]?.team)) break;
+        this.#playId(PART_SOUNDS.blink, e.u, e.c + PART_SOUNDS.heightM, e.v, 1, e.a % turretSlot, e.a === me);
+        break;
+      }
+      case EV.HARPOON:   // every phase change: the shot at the bearer, the bite at the target (the caught player hears it on itself)
+        if (e.b === HARPOON_PHASE.FLIGHT) this.#playId(PART_SOUNDS.harpoonShot, e.x, e.y, e.z, 1, e.a % turretSlot, e.a === me);
+        else if (e.b === HARPOON_PHASE.HOLD) this.#playId(PART_SOUNDS.harpoonHit, e.x, e.y, e.z, 1, e.a % turretSlot, me >= 0 && e.d === me);
         break;
       case EV.ENEMY_FIRE:
         this.#playId('shot.turret', e.x, e.y, e.z, 1, turretSlot, false);
@@ -1085,7 +1175,7 @@ export class ArenaAudio {
 
   #playId(id, x, y, z, gainMul, slot, own) {
     const sound = this.#sounds.get(id);
-    if (sound) this.#play(sound, x, y, z, gainMul, 1, slot, own);
+    return sound ? this.#play(sound, x, y, z, gainMul, 1, slot, own) : false;   // [C182] true = it started
   }
 
   // ---- [C116] monster voices ---------------------------------------------------------------------------------------

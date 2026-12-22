@@ -55,6 +55,7 @@ import { WEAPON_KIND } from './world.js';
 import { KILLER_MONSTER } from './damage.js';   // [C125 review] a death by a monster pays nobody
 import { groundAt } from './barriers.js';
 import { SF_KIND, SF_TEAMS } from './steelfrontWorld.js';
+import { structureArmor } from './armorMods.js';   // [C180] (leaf module)
 import { repairShop, hashShop } from './steelfrontShop.js';   // [C126] assembly: repair in the zones, its hash part
 import { resetGrowth, stepGrowth, hashGrowth } from './steelfrontGrowth.js';   // [C145] growth of the parts, arm shields
 import { BODY, assistBodyOf, markAssisters, clearBody, resetAssist, hashAssist } from './steelfrontAssist.js';   // [C148]
@@ -257,6 +258,7 @@ export function unitHitStructure(sim, boxIndex, damage, team, x, y, z) {
  * Always the full amount (no armour, no falloff); destroyed at 0 HP.
  */
 export function damageStructure(sim, s, damage, owner, x, y, z) {
+  damage *= structureArmor(sim, s);   // [C180] drill fist / rivets: armour ignored or shot off (1 = as before)
   const taken = damage < s.hp ? damage : s.hp;
   s.hp -= taken;
   s.lastHitBy = owner;

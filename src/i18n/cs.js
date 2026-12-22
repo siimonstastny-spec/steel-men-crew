@@ -248,6 +248,17 @@ export default {
   'arena.hud.overheat': 'PŘEHŘÁTÍ',
   'arena.hud.shieldUp': 'Štít zvednut',   // [C108]
   'arena.hud.legs': 'Nohy',
+  // [C164] world directions on the heading indicator, from north clockwise
+  'arena.hud.compass.n': 'S',
+  'arena.hud.compass.ne': 'SV',
+  'arena.hud.compass.e': 'V',
+  'arena.hud.compass.se': 'JV',
+  'arena.hud.compass.s': 'J',
+  'arena.hud.compass.sw': 'JZ',
+  'arena.hud.compass.w': 'Z',
+  'arena.hud.compass.nw': 'SZ',
+  'arena.hud.armShield': 'Štít',                // [C172]
+  'arena.hud.armShieldBroken': 'Štít zničen',   // [C172]
   'arena.glass.lock': 'Zámek',
   'arena.glass.legs': 'Nohy',
   'arena.glass.weapons': 'Zbraně · rakety',
@@ -445,6 +456,12 @@ export default {
   'arena.aux.kind.shell': 'Houfnice',
   'arena.aux.kind.ray': 'Paprsek',
   'arena.aux.kind.area': 'EMP',
+  // [C168] HUD names of slot weapons by RTS weapon id, short (the row is narrow); without one = arena.aux.kind.*
+  'arena.aux.weapon.flak': 'Flak',
+  'arena.aux.weapon.plasmaGunsTorso': 'Plazma',
+  'arena.aux.weapon.plasmaLegs': 'Plazma',
+  'arena.aux.weapon.laserGunsTorso': 'Laser',
+  'arena.aux.weapon.legLaser': 'Laser',
   'arena.aux.status.none': '–',
   'arena.aux.status.ready': 'připraveno',
   'arena.aux.status.firing': 'pálí',
@@ -479,6 +496,26 @@ export default {
   'workshop.act.cloakStanding': 'skrývá jen ve stoje',
   'workshop.act.breaksOnAttack': 'výstřel ho zruší',
   'workshop.act.detection': 'Detekce: odhalí nepřátele do {radius} m, i maskované a za zdí',
+  // [C180] new RTS parts: slot names, active / passive abilities, weapon mechanics
+  'arena.aux.weapon.stomp': 'Dupnutí',
+  'arena.aux.weapon.droneSwarm': 'Drony',
+  'arena.aux.kind.drone': 'Drony',
+  'arena.act.kind.harpoon': 'Harpuna',
+  'arena.act.kind.blink': 'Přesun',
+  'workshop.act.harpoon': '{slot}: harpuna do {range} m, {damage} poškození/s, drží {duration} s, obnova {cooldown} s',
+  'workshop.act.blink': '{slot}: okamžitý přesun až {range} m i přes zeď, obnova {cooldown} s',
+  'workshop.ability.commandAura': 'Spojenci do {radius} m: palba o {rate} % rychlejší a přesnější',
+  'workshop.ability.stability': 'Nejde odhodit, přesnější střelba',
+  'workshop.ability.reactor': 'Při střelbě se palba postupně zrychlí až o {max} %',
+  'workshop.ability.cooling': 'Schopnosti Q a E se obnoví o {cooldown} % dřív, štíty se dobíjejí o {shield} % rychleji',
+  'workshop.mechanic.drones': 'Každý dron letí na jiný cíl před tebou, zbylé na ten pod zaměřovačem',
+  'workshop.mechanic.burst': '{n} rány po sobě, hlavně se střídají',
+  'workshop.mechanic.armorPierce': 'Ignoruje {pct} % pancíře',
+  'workshop.mechanic.armorShred': 'Zásahy ubírají cíli pancíř, nejvýš o {pct} bodů na {s} s',
+  'workshop.mechanic.ramp': 'Na stejném cíli sílí až na {max}násobek',
+  'workshop.mechanic.thrust': 'Bodnutí zraní i nepřítele za cílem ({pct} %)',
+  'workshop.mechanic.pass': 'Pomalá koule proletí nepřáteli, další zraní na {pct} %',
+  'workshop.mechanic.sweep': 'Dlouhý dosah {m} m, zasáhne všechny v oblouku',
   'workshop.aux.line': '{slot}: {kind} – poškození {damage}{burst}, dosah {range} m, nabití {cooldown} s, munice {ammo}',
   'workshop.aux.slot.torso': 'Zbraň trupu ({key})',
   'workshop.aux.slot.legs': 'Zbraň nohou ({key})',
@@ -795,8 +832,8 @@ export default {
   'cosmetics.hint': 'Kosmetika je jen vzhled a patří všem tvým pilotům. Nasadíš ji v dílně.',
   'cosmetics.filter.all': 'Vše',
   'cosmetics.filter.myFaction': 'Jen pro mou frakci',
-  'cosmetics.slot.head': 'Hlava',
-  'cosmetics.slot.headSkin': 'Povrch hlavy',   // [C63]
+  'cosmetics.slot.headSet': 'Headset',   // [C177] uši, rohy, gentleman
+  'cosmetics.slot.makeup': 'Make-up',    // [C177] lebka
   'cosmetics.slot.back': 'Záda',
   'cosmetics.slot.shoulderL': 'Levé rameno',
   'cosmetics.slot.shoulderR': 'Pravé rameno',
@@ -821,6 +858,12 @@ export default {
   'cosmetic.bunny_ears.desc': 'Dvě dlouhé uši na temeno. Jedno se v boji zlomilo.',
   'cosmetic.skull.name': 'Lebka',   // [C63]
   'cosmetic.skull.desc': 'Kostěná lebka přes hlavu mecha. Každá frakce má vlastní podobu.',
+  'cosmetic.demon_horns.name': 'Hořící démoní rohy',   // [C175]
+  'cosmetic.demon_horns.desc': 'Dva tenké rohy do srpku nad hlavou. Pořád hoří a nikdy neshoří.',
+  'cosmetic.gentleman.name': 'Starý gentleman',   // [C176]
+  'cosmetic.gentleman.desc': 'Cylindr, monokl na zlatém řetízku a pořádný zatočený knír.',
+  'cosmetic.bunny_makeup.name': 'Králičí make-up',   // [C178]
+  'cosmetic.bunny_makeup.desc': 'Růžový čumáček, vousky a dva pořádné zoubky. Nejroztomilejší padesát tun na bojišti.',
   'workshop.cosmetics': 'Kosmetika',
   'workshop.cosmetic.none': 'Žádná',
   'workshop.cosmetic.shop': 'Obchod',
@@ -1010,7 +1053,6 @@ export default {
   'sf.hud.gainLast': 'POSLEDNÍ ÚDER +{n} ₵',
   'sf.hud.gainAssist': 'ASISTENCE +{n} ₵',   // [C148]
   'sf.hud.why.assist': 'asistence',          // [C148]
-  'sf.hud.armShield': 'ŠTÍT PAŽE',           // [C147]
   'sf.hud.locked': '🔒',
   'sf.hud.lane.top': 'H',
   'sf.hud.lane.mid': 'S',
@@ -1585,6 +1627,7 @@ export default {
   'campaign.radio.z2.merc': 'Letadla? To jsem ještě nedělal.',
   'campaign.radio.z2.rules': 'Všechno, co dopadne na rampu, jí ubírá. Bombardéry nesmí přeletět dvakrát. Dva tanky hlídají zem, na nebe nedosáhnou.',
   'campaign.radio.z2.wave1': 'Stíhačky Merkuru ze severu! Tři kusy.',
+  'campaign.radio.z2.shield': 'Na levé ruce máš štít. Drž její spoušť a zvedne se. Kryje jen to, k čemu jsi čelem.',   // [C168]
   'campaign.radio.z2.wave2': 'Venuše od východu: laserové stíhačky a bombardér.',
   'campaign.radio.z2.bomberDown': 'Bombardér padá. Další?',
   'campaign.radio.z2.wave3': 'Výsadek Venuše na pláni na východě a těžké stíhačky ze severovýchodu. Nenech je u rampy.',

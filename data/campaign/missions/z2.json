@@ -1,5 +1,5 @@
 {
-  "_comment": "STEEL MEN: Crew - mission Z2 'Kosmodrom Atlas' (block C97, docs/campaign/OUTLINE.md kap. 3): Předpolí (forefield). The mercenary (the employer's flak mech of data/campaign.json) defends the launch ramp of an Atlas ark on the open plain north-east of the city (zone 'ramp', 34 m round (165, -95): nothing of the arena stands in it; the ark is a visual prop only, no collision - script props, C94) against an air raid of Mercury (faction mercury: the RTS has no Mercury aircraft model, the view falls back to race earth) and Venus. Four waves by time: jets from the north, Venus laser jets with a hover bomber from the east, Venus mechs on foot from the east with heavy fighters from the north-east, and last two heavy bombers with an escort from the north. Every raider's shot, bomb or falling wreck landing in the ramp zone takes its damage off the ramp's integrity (hp 3000; one heavy bomber's two runs deal ~1500 - the player must stop the bombers). Won when every raider is shot down or flew off (raid objective); lost at integrity 0, when the player falls or at the time limit. Optional: shoot down 8 aircraft. Two Atlas Guard gun tanks guard the ramp (effect 'tanks'); they cannot hit aircraft (no anti-air weapon), only the Venus mechs. Aircraft spawn outside the arena walls (within balance.aircraft.rules.edgeMargin). Points checked against the arena's obstacles (dev/campaign-aircraft-test). Format: src/sim/campaignPlan.js.",
+  "_comment": "STEEL MEN: Crew - mission Z2 'Kosmodrom Atlas' (block C97, docs/campaign/OUTLINE.md kap. 3): Předpolí (forefield). The mercenary (the employer's flak mech of data/campaign.json) defends the launch ramp of an Atlas ark on the open plain north-east of the city (zone 'ramp', 34 m round (165, -95): nothing of the arena stands in it; the ark is a visual prop only, no collision - script props, C94) against an air raid of Mercury (faction mercury: the RTS has no Mercury aircraft model, the view falls back to race earth) and Venus. Four waves ([C168] the next one 10 s after the last one is gone - shot down or flew off - and at 25 / 115 / 205 / 300 s at the latest; the last one waits for the Venus mechs too, but at most 95 s from the third wave's arrival, the gap of the fixed times): jets from the north, Venus laser jets with a hover bomber from the east, Venus mechs on foot from the east with heavy fighters from the north-east, and last two heavy bombers with an escort from the north. Every raider's shot, bomb or falling wreck landing in the ramp zone takes its damage off the ramp's integrity (hp 3000; one heavy bomber's two runs deal ~1500 - the player must stop the bombers). Won when every raider is shot down or flew off (raid objective); lost at integrity 0, when the player falls or at the time limit. Optional: shoot down 8 aircraft. Two Atlas Guard gun tanks guard the ramp (effect 'tanks'); they cannot hit aircraft (no anti-air weapon), only the Venus mechs. Aircraft spawn outside the arena walls (within balance.aircraft.rules.edgeMargin). Points checked against the arena's obstacles (dev/campaign-aircraft-test). Format: src/sim/campaignPlan.js.",
   "version": 1,
   "id": "z2",
   "arena": "forefield",
@@ -48,17 +48,20 @@
     { "on": { "type": "time", "s": 25 }, "do": [
       { "type": "spawn", "group": "jets1" },
       { "type": "radio", "speaker": "wendt", "key": "campaign.radio.z2.wave1" }] },
-    { "on": { "type": "time", "s": 115 }, "do": [
+    { "on": { "type": "groupDestroyed", "group": "jets1" }, "emptyOk": false, "delay": 2, "do": [{ "type": "radio", "speaker": "wendt", "key": "campaign.radio.z2.shield" }] },
+    { "on": { "type": "time", "s": 115 }, "or": [{ "type": "groupDestroyed", "groups": ["jets1"], "delay": 10 }], "do": [
       { "type": "spawn", "group": "lasers" },
       { "type": "spawn", "group": "venusBomber" },
       { "type": "radio", "speaker": "wendt", "key": "campaign.radio.z2.wave2" }] },
     { "on": { "type": "unitDestroyed", "group": "venusBomber", "unit": 0 }, "emptyOk": false, "do": [{ "type": "radio", "speaker": "merc", "key": "campaign.radio.z2.bomberDown" }] },
-    { "on": { "type": "time", "s": 205 }, "do": [
+    { "on": { "type": "time", "s": 205 }, "or": [{ "type": "groupDestroyed", "groups": ["lasers", "venusBomber"], "delay": 10 }], "do": [
       { "type": "spawn", "group": "venusMechs" },
       { "type": "spawn", "group": "heavies" },
       { "type": "radio", "speaker": "wendt", "key": "campaign.radio.z2.wave3" }] },
     { "on": { "type": "groupDestroyed", "group": "venusMechs" }, "emptyOk": false, "do": [{ "type": "radio", "speaker": "merc", "key": "campaign.radio.z2.mechsDown" }] },
-    { "on": { "type": "time", "s": 300 }, "do": [
+    { "on": { "type": "time", "s": 300 }, "or": [
+      { "type": "groupDestroyed", "groups": ["heavies", "venusMechs"], "delay": 10 },
+      { "type": "groupSpawned", "group": "heavies", "delay": 95 }], "do": [
       { "type": "spawn", "group": "bombers" },
       { "type": "spawn", "group": "escort" },
       { "type": "radio", "speaker": "wendt", "key": "campaign.radio.z2.wave4" }] },

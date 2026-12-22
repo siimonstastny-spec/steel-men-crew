@@ -7,7 +7,7 @@
 import * as THREE from 'three';
 import { MODEL_MIRROR, MODEL_ROOT_URL, MODEL_TEAM_PAINT } from '../src/config.js';
 import { ModelLibrary } from '../src/view/assets/ModelLibrary.js';
-import { V2_NODES, PIVOT_TOLERANCE, resolveV2Parts, v2PartOptions } from '../src/view/assets/MechV2.js';
+import { PART_NODE, PIVOT_TOLERANCE, resolveV2Parts, v2NodeName, v2PartOptions, v2SegmentAlias } from '../src/view/assets/MechV2.js';
 import { mechModelKey, parseMechModelKey, modelPartsOfEntry, modelPartsFor, weaponArmPart } from '../src/view/assets/mechModelKey.js';
 import { loadoutToMech } from '../src/loadout/convert.js';
 import { COCKPIT_ARMS } from '../src/config/cockpit.js';
@@ -157,8 +157,15 @@ async function main() {
       else if (entry) for (const [s, file] of Object.entries(entry)) mapped.set(file, `${f} ${id}.${s}`);
     }
   }
-  const notInIndex = [...mapped.keys()].filter((file) => !indexFiles.has(file));
-  check(notInIndex.length === 0, 'every file of the V2 catalog is in the index', notInIndex.join(', '));
+  // [C179] files of the parts added by data/loadout.json rtsParts.enable come straight from the RTS new-parts export (no index)
+  const addedFiles = new Set();
+  for (const fac of Object.values(v2.factions ?? {})) {
+    for (const [id, entry] of Object.entries(fac.parts ?? {})) {
+      if (catalog.parts[id]?.added) for (const file of typeof entry === 'string' ? [entry] : Object.values(entry ?? {})) addedFiles.add(file);
+    }
+  }
+  const notInIndex = [...mapped.keys()].filter((file) => !indexFiles.has(file) && !addedFiles.has(file));
+  check(notInIndex.length === 0, `every file of the V2 catalog is in the index or belongs to an added part (${addedFiles.size} files)`, notInIndex.join(', '));
   const unused = [...indexFiles].filter((file) => !mapped.has(file));
   check(unused.length === 0, 'every file of the index is used by the V2 catalog', unused.join(', '));
 
@@ -203,7 +210,8 @@ async function main() {
   }
 
   // ---- GLB headers: node extras, team materials, sides, pivots ------------------------------------------------------
-  section(`GLB headers of all ${indexFiles.size} files (node extras, team materials by extras, arm sides, pivot nodes)`);
+  const files = [...new Set([...indexFiles, ...addedFiles])].sort();
+  section(`GLB headers of all ${files.length} files (node extras, team materials by extras, arm sides, pivot nodes)`);
   const segs = v2.segments ?? {};
   const facOf = (file) => file.slice(0, file.indexOf('/'));
   const slotOf = new Map();   // file -> 'armL' | 'armR' | 'legs' | 'torso'
@@ -220,17 +228,18 @@ async function main() {
   const sideBad = [];
   const pivotBad = [];
   const unknownNodes = [];
-  const files = [...indexFiles].sort();
+  const partNodeBad = [];   // [C179] anim_ / socket_ / glow_ / pst_ nodes without a known joint
   for (const file of files) {
     let j;
     const path = `models/rts/mech-v2/${file}`;
     const mirrored = MODEL_MIRROR.pattern.test(path);   // [PAGES3] a right arm is made from the left file
     try { j = await glbJson(new URL(mirrored ? path.replace(MODEL_MIRROR.pattern, MODEL_MIRROR.source) : path, MODEL_ROOT_URL)); } catch (err) { fileFails++; check(false, `${file} readable`, String(err)); continue; }
     const fac = v2.factions[facOf(file)];
-    const alias = fac?.segmentAlias ?? {};
+    const alias = v2SegmentAlias(fac, file);
     for (const n of j.nodes ?? []) {
-      if (n.mesh === undefined) continue;
       const node = n.extras?.node;
+      if (PART_NODE.test(n.name) && !segs[alias[node] ?? node]) partNodeBad.push(`${file}:${n.name}(${node ?? '-'})`);
+      if (n.mesh === undefined) continue;
       if (!node || !segs[alias[node] ?? node]) unknownNodes.push(`${file}:${n.name}(${node ?? '-'})`);
     }
     const team = (j.materials ?? []).filter((m) => m.extras?.runtimeColor === MODEL_TEAM_PAINT.tag);
@@ -243,7 +252,7 @@ async function main() {
     }
     for (const [jn, jd] of Object.entries(fac?.joints ?? {})) {
       for (const name of jd.nodes ?? []) {
-        const n = (j.nodes ?? []).find((x) => x.name === name);
+        const n = (j.nodes ?? []).find((x) => v2NodeName(fac, x.name) === name);
         if (!n) continue;
         const p = n.translation ?? [0, 0, 0];
         const d = Math.hypot(Math.abs(p[0]) - jd.at[0], p[1] - jd.at[1], p[2] - jd.at[2]);
@@ -253,6 +262,7 @@ async function main() {
   }
   check(fileFails === 0, `all ${files.length} GLB files exist and are GLB`);
   check(unknownNodes.length === 0, 'every mesh has a known extras.node (segments / segmentAlias)', unknownNodes.slice(0, 12).join(', '));
+  check(partNodeBad.length === 0, 'every anim_ / socket_ / glow_ / pst_ node names its joint (extras.node)', partNodeBad.slice(0, 12).join(', '));
   check(noTeam.length === 0, 'every file has team materials (extras runtimeColor = team-palette)', noTeam.join(', '));
   if (shellTeamNames.size) info(`"team" in the name but NO extras (faction shell colour, not repainted): ${[...shellTeamNames].join(', ')}`);
   check(sideBad.length === 0, 'arm files sit on the side they are mounted (armL = model +x)', sideBad.join('; '));
@@ -269,6 +279,10 @@ async function main() {
     keys.push(typeId);
     const opt = v2PartOptions(v2, def.v2);
     keys.push(mechModelKey(typeId, { legs: opt.legs[1], torso: opt.torso[1], armL: opt.arm[1], armR: opt.arm[2] }));
+    // [C179] the mech of the faction's four added parts
+    const isNew = (id) => catalog.parts[id]?.added;
+    const [armA, armB] = opt.arm.filter(isNew);
+    if (armA) keys.push(mechModelKey(typeId, { legs: opt.legs.find(isNew), torso: opt.torso.find(isNew), armL: armA, armR: armB }));
   }
   const types = await lib.loadMechs(keys);
   check(types.length === keys.length, `loaded ${types.length}/${keys.length} keys`, [...lib.failed].join(', '));

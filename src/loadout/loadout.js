@@ -2,7 +2,7 @@
 // simulation will get, comparison of two loadouts (workshop), repair of bad data. Pure and deterministic (see catalog.js).
 //
 //   loadout = { faction: 'earth', legs: 'Basic.legs', torso: 'Basic.torso', armL: 'RocketVolley.arm', armR: 'SwordKatana.arm',
-//               cosmetics?: { head: 'bunny_ears' } }      ([C18] looks only: validation / summary / simulation ignore it)
+//               cosmetics?: { headSet: 'bunny_ears' } }   ([C18] looks only: validation / summary / simulation ignore it)
 //   validateLoadout(catalog, loadout, { owned?: Set | string[] }) -> { ok, errors: [{ code, slot, part? }], warnings: [{ code, factor }] }
 //   summarize(catalog, loadout) -> stats (walk speed, HP per part, weapons, overload, power ...) or null when a part is unknown
 //   compareSummaries(a, b) -> rows for the workshop: { key, a, b, delta, pct (null = base <= 0 / ~0), better: 1 | 0 | -1 }
@@ -98,6 +98,7 @@ export function canMount(catalog, loadout, slot, partIdValue, { owned = null } =
 // ---------------------------------------------------------------------------------------------------------------- summary
 
 const SUMMARY_DECIMALS = 100;
+const ARMOR_TERM_DIGITS = 1e4;   // [C180] armour terms rounded to 4 decimals (the same on every JS engine)
 const r2 = (v) => Math.round(v * SUMMARY_DECIMALS) / SUMMARY_DECIMALS;
 
 /**
@@ -144,6 +145,8 @@ export function summarize(catalog, loadout) {
   const armShields = [shieldOf(armL, armLHp), shieldOf(armR, armRHp)];
   const hpParts = { leftLeg: hp(legs), rightLeg: hp(legs), torso: hp(torso),
     leftArm: armLHp - (armShields[0]?.hp ?? 0), rightArm: armRHp - (armShields[1]?.hp ?? 0) };
+  const term = (p) => Math.round(p.armorTerm * mod.armor * ARMOR_TERM_DIGITS) / ARMOR_TERM_DIGITS;   // [C180]
+  const armorTerms = { leftLeg: term(legs), rightLeg: term(legs), torso: term(torso), leftArm: term(armL), rightArm: term(armR) };
   const shieldHp = (armShields[0]?.hp ?? 0) + (armShields[1]?.hp ?? 0);
   const hpTotal = Object.values(hpParts).reduce((a, b) => a + b, 0) + shieldHp;   // power counts the shields too
   const dps = r2(weapons.reduce((a, w) => a + (w ? w.dps : 0), 0));
@@ -170,6 +173,8 @@ export function summarize(catalog, loadout) {
     modelIsFallback: faction.modelIsFallback,
     hp: hpParts,
     hpTotal,
+    armorTerms,          // [C180] per simulation part: the armour share t inside its HP, HP = base x (1 + t) (armour piercing)
+    mass: r2(legs.mass + torso.mass + armL.mass + armR.mass),   // [C180] RTS mass of the whole mech (harpoon pull)
     armShields,          // [left, right] = { hp, absorb } | null (block C8)
     shieldHp,            // sum of the arm shield HP (part of hpTotal)
     load: over.load, capacity: over.capacity, overloaded: over.over, overloadFactor: r2(over.factor),

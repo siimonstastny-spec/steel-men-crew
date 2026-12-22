@@ -55,7 +55,11 @@
 //          warn colour in the wind-up: the strike is readable)
 // Monsters are enslaved, twisted races (docs/lore.md): organic, asymmetric, nothing like the robots. The boss is a Tyrant.
 
-export const MONSTER_SHAPES = Object.freeze({
+import { DEFENSE_MOTION } from './monsterShapesDefense.js';
+
+// [C162] The eight Defense families (crawler, hound, ogre, spitter, caster, tyrant, overseer, colossus): their `gait`, `model` and
+// `anim` below are the ones of the old models and are NOT used; monsterShapesDefense.js replaces them (MONSTER_SHAPES below)
+const SHAPES = {
   // thrall: a hunched knuckle-walker, one swollen claw arm, one withered arm, head sunk forward
   crawler: {
     footprint: 0.42,
@@ -963,6 +967,10 @@ export const MONSTER_SHAPES = Object.freeze({
       attack: { body: -22, head: -8, jaw: -24, tail: 22, tail2: 26, armL: [0, 20], armR: [0, -20] },
       death: { body: [-12, 14], head: [-16, 6], jaw: -14, tail: 20, tail2: 24, armL: [0, 48], armR: [0, -38], legL: [-14, 12], legR: [-14, -12], legBL: [12, 12], legBR: [12, -12], shinL: [-30, 10], shinR: [-30, -10], shinBL: [30, 10], shinBR: [30, -10] },
       flap: { deg: 30, hz: 8 },
+      // [C163] the pose in flight (HunterFlyers.js, JS only): nose a little down, the legs drawn in under the body, never walking
+      fly: { body: -6, head: 5, tail: 4, tail2: 6, legL: [-30, 6], legR: [-30, -6], shinL: -20, shinR: -20, legBL: [-12, 8], legBR: [-12, -8], shinBL: 12, shinBR: 12 },
+      // ... and its strike out of the air: it rears up, the sting and all legs ahead
+      sting: { body: 46, head: -34, jaw: -24, tail: 24, tail2: 14, armL: [-20, 10], armR: [-20, -10], legL: [34, -8], legR: [34, 8], shinL: 22, shinR: 22, legBL: [46, -6], legBR: [46, 6], shinBL: 16, shinBR: 16 },
     },
     parts: [
       { g: 'ball', m: 'skin', b: 'body', p: [0, 0.64, 0.03], s: [0.38, 0.42, 0.72] },
@@ -1237,9 +1245,24 @@ export const MONSTER_SHAPES = Object.freeze({
       hold: [{ at: 0, body: -5, head: 6, jaw: -6 }, { at: 0.35, body: -6, head: -17, jaw: 20 }, { at: 0.65, body: [-5, 1], head: -8, jaw: 10 }],
       ranged: [{ at: 0.5, body: 4, head: -10, jaw: 12 }, { at: 1, body: 8, head: -4, jaw: 4 },
         { at: 1.4, body: -3, head: 14, jaw: -14, hard: true }, { at: 2, body: -2, head: 10, jaw: -10 }],
-      sig: [{ at: 0.2, body: -6, head: -16, jaw: 18, legL: [50, -6], legR: [-12, 0] }, { at: 0.4, body: [-10, 2], head: -18, jaw: 20, legL: [-12, 0], legR: [50, 6] }, { at: 0.6, body: [-14, -2], head: -20, jaw: 22, legL: [50, -6], legR: [-12, 0] },
-        { at: 0.8, body: [-18, 2], head: -20, jaw: 22, legL: [-12, 0], legR: [50, 6] }, { at: 1, body: -22, head: -20, jaw: 22 }, { at: 1.02, body: 26, head: 14, jaw: -14, legL: [45, -10], legR: [45, 10] },
-        { at: 1.45, body: 22, head: 14, jaw: -14, legL: [50, -12], legR: [50, 12] }, { at: 1.8, body: -5, head: 2, jaw: -2, hard: true }, { at: 2, body: -2, head: 1 }],
+      // [C166] sig = the burrow (docs/notes/c166-burrower.md; 0..1 digging in, 1.02..2 coming up, data digCrouch 0.3): it
+      // crouches and the fore legs scrape in turn (0..0.3), then mouth shut like a spade and both fore legs reach ahead into
+      // the hole while the hind legs push (the whole body tips nose down and sinks: monsterPose.js burrowTilt); out of the
+      // ground mouth wide open, fore legs up and over the edge, they pull it out (1.6) and it stands (1.8, hard)
+      sig: [{ at: 0.06, low: 0.15, body: 3, head: -10, jaw: 12, legL: [48, -6], legR: [-12, 0] },
+        { at: 0.12, low: 0.25, body: -4, head: -14, jaw: 16, legL: [-14, 0], legR: [50, 6] },
+        { at: 0.18, low: 0.28, body: [-5, 2], head: -16, jaw: 18, legL: [50, -6], legR: [-14, 0] },
+        { at: 0.24, low: 0.3, body: [-6, -2], head: -18, jaw: 20, legL: [-14, 0], legR: [50, 6] },
+        { at: 0.32, low: 0.3, body: -8, head: -20, jaw: 22, legL: [30, -4], legR: [30, 4] },
+        { at: 0.55, body: -12, head: -20, jaw: 22, legL: [40, -8], legR: [40, 8] },
+        { at: 0.8, body: -14, head: -20, jaw: 22, legL: [42, -10], legR: [42, 10], legBL: [-18, 0], legBR: [-18, 0] },
+        { at: 1, body: -10, head: -20, jaw: 22, legL: [40, -10], legR: [40, 10], legBL: [-24, 0], legBR: [-24, 0] },
+        // [C166 QA] coming up starts from the dig's last pose and opens into the burst by 1.15 (no snap at its first tick)
+        { at: 1.02, body: -10, head: -20, jaw: 22, legL: [40, -10], legR: [40, 10], legBL: [-24, 0], legBR: [-24, 0] },
+        { at: 1.15, body: 18, head: 14, jaw: -14, legL: [50, -12], legR: [50, 12] },
+        { at: 1.35, body: 16, head: 12, jaw: -12, legL: [40, -10], legR: [40, 10] },
+        { at: 1.6, body: 6, head: 4, jaw: -4, legL: [-16, -6], legR: [-16, 6] },
+        { at: 1.8, low: 0.1, body: -4, head: 2, jaw: -2, hard: true }, { at: 2, body: -1, head: 1 }],
       death: [{ at: 0.08, body: [7, 3], head: 14, jaw: -14 }, { at: 0.22, low: 0.35, limp: 0.1, spread: 0.3, body: [-4, -5], head: 10, jaw: -10 },
         { at: 0.4, low: 1, limp: 0.6, spread: 1, body: [-2, 18], head: -6, jaw: 4, hard: true }, { at: 0.45, low: 0.94, limp: 0.7, spread: 1, body: [-1, 14], head: -3, jaw: 0 },
         { at: 0.54, low: 1, limp: 1, spread: 1.1, body: [-2, 20], head: -9, jaw: 4 }],
@@ -1445,7 +1468,12 @@ export const MONSTER_SHAPES = Object.freeze({
       { g: 'ball', m: 'glow', b: 'armL', p: [-0.25, 0.75, -0.83], s: [0.1, 0.34, 0.21], f: 'g' },
     ],
   },
-});
+};
+
+for (const id of Object.keys(DEFENSE_MOTION)) SHAPES[id] = { ...SHAPES[id], ...DEFENSE_MOTION[id] };   // [C162]
+
+/** Every family: what the view, the dev pages and the generator of src/sim/monsterPoseData.js read */
+export const MONSTER_SHAPES = Object.freeze(SHAPES);
 
 /** Family drawn when a type names one this file does not know */
 export const MONSTER_SHAPE_FALLBACK = 'crawler';
@@ -1461,7 +1489,13 @@ export const MONSTER_SHAPE_FALLBACK = 'crawler';
 export const MONSTER_BONES = Object.freeze(['body', 'head', 'jaw', 'tail', 'armL', 'armR', 'legL', 'legR', 'legBL', 'legBR',
   'shinL', 'shinR', 'shinBL', 'shinBR', 'pawL', 'pawR', 'pawBL', 'pawBR', 'sac',
   'legML', 'legMR', 'shinML', 'shinMR', 'pawML', 'pawMR', 'legNL', 'legNR', 'shinNL', 'shinNR', 'pawNL', 'pawNR',
-  'head2', 'jaw2', 'neck', 'neck2', 'tail2', 'tail3']);
+  'head2', 'jaw2', 'neck', 'neck2', 'tail2', 'tail3',
+  // [C162] the two-legged rig (docs/notes/c162-rig.md): pelvis = body, waist, chest, collar bones, elbows, wrists, toes
+  'spine', 'chest', 'clavL', 'clavR', 'foreL', 'foreR', 'handL', 'handR', 'toeL', 'toeR',
+  // ... and the hind toes of the four-legged rig (c162-rig-quad.md)
+  'toeBL', 'toeBR',
+  // ... and what hangs from the hands: the Overseer's two chains (parent hand*, each link rigid), the Colossus' hammer (parent handR)
+  'chainL', 'chainR', 'chainL2', 'chainR2', 'chainL3', 'chainR3', 'hammer']);
 
 /** [C80] Colour roles (index = the role number in MonstersView and in the model's monInfo attribute) */
 export const MONSTER_ROLES = Object.freeze(['skin', 'dark', 'bone', 'glow', 'claw']);

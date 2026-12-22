@@ -8,7 +8,7 @@
 //  - anything else (the bash of shield arms, the Defense turret gun, monsters): none -> today's look.
 // Unlike the RTS WeaponFxMap (it guesses the weapon from a shot signature) Crew knows the weapon, so no signatures.
 // Visual only. Pure data after load (no three.js).
-import { WEAPON_FX, LOADOUT_IDS, MODEL_ROOT_URL } from '../../config.js';
+import { WEAPON_FX, LOADOUT_IDS, MODEL_ROOT_URL, PART_NODES } from '../../config.js';
 
 const SECTIONS = ['arm', 'torso', 'legs'];
 
@@ -28,9 +28,12 @@ export class WeaponFxMap {
   /**
    * @param {object} fxModels  parsed data/rts/fxModels.json
    * @param {object} stats     parsed data/rts/stats.json
+   * @param {object} [extra]   [C181] entries of weapon ids fxModels.json does not have yet (data/partNodes.json weaponFx;
+   *   same shape as its `weapons`, an id of fxModels.json wins)
    */
-  constructor(fxModels, stats) {
+  constructor(fxModels, stats, extra = null) {
     this.data = fxModels;
+    this.extra = extra ?? {};
     this.files = new Map();       // model name -> path (relative to the project root)
     for (const kind of ['projectile', 'muzzle', 'impact']) {
       const dir = fxModels?.paths?.[kind] ?? '';
@@ -113,8 +116,8 @@ export class WeaponFxMap {
   }
 
   #build(id) {
-    const entry = this.data?.weapons?.[id];
-    if (!entry) return null;
+    const entry = this.data?.weapons?.[id] ?? (Object.hasOwn(this.extra, id) ? this.extra[id] : null);   // [C181]
+    if (!entry?.family) return null;
     const fam = this.data.families?.[entry.family] ?? {};
     const pick = (k) => (entry[k] !== undefined ? entry[k] : fam[k]);
     const w = this.rts.get(id) ?? { splash: 0, size: 0, color: -1, shape: '', range: 0 };
@@ -173,8 +176,8 @@ export function loadWeaponFxMap(rootUrl = MODEL_ROOT_URL) {
     if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
     return res.json();
   };
-  const run = Promise.all([get(WEAPON_FX.dataPath), get(WEAPON_FX.statsPath)])
-    .then(([fx, stats]) => new WeaponFxMap(fx, stats));
+  const run = Promise.all([get(WEAPON_FX.dataPath), get(WEAPON_FX.statsPath), get(PART_NODES.dataPath).catch(() => null)])
+    .then(([fx, stats, parts]) => new WeaponFxMap(fx, stats, parts?.weaponFx));   // [C181] + the new parts' weapons
   job = run;
   run.catch(() => { if (job === run) job = null; });
   return run;

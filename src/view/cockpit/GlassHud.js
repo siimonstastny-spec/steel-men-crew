@@ -17,15 +17,17 @@
 
 import { hudWeaponName } from '../weaponLabel.js';
 import { COCKPIT_GLASS,COCKPIT_SCREENS, DEFENSE_HUD } from '../../config.js';
-import { energyShift, glassArmLabelHalf, glassTextScale, shieldShift } from './hudFit.js';   // [C46 QA] text floors, labels kept clear
+import { energyShift, glassArmLabelHalf, glassTapeShift, glassTextScale, shieldShift } from './hudFit.js';   // [C46 QA] text floors, labels kept clear
 import { openPortalMask, portalIsOpen } from '../portalState.js';   // [C25] Defense portals on the sonar
 import { WEAPON_KIND } from '../../sim/world.js';
 import { LOCK } from '../../sim/lock.js';
 import { MONSTER_LOCK, VEHICLE_LOCK, isVehicleRef } from '../../sim/monsterRef.js';
 import { VEHICLE_HUD } from '../../config.js';   // [C95] vehicle contacts on the sonar
 import { CONTACT_HUD } from '../../config.js';   // [C97] aircraft triangles, neutral contacts
+import { HUD_COMPASS } from '../../config.js';   // [C164] world directions on the heading tape
+import { HUD_ARM_SHIELD } from '../../config.js';   // [C172] arm shield durability in the arm readouts
 import { el } from '../dom.js';
-import { litOf, shieldReadout, shieldTopOf } from './hudValues.js';
+import { armShieldSteps, litOf, shieldReadout, shieldTopOf } from './hudValues.js';
 import { drawEnergyIcon, energyIconPos, ENERGY_ICON_COUNT } from './energyIcons.js';   // [C81] corner icons
 import { isArmBroken, PART_STATE_BROKEN, weaponLostKey } from '../armState.js';   // [C60] Defense: broken arm != shot off
 
@@ -35,6 +37,11 @@ const EVEN = 1 / 3;
 const TRI_APEX = Math.sqrt(3) / 3, TRI_BASE = Math.sqrt(3) / 6;
 const EMPTY_DASH = [];
 const SVG_NS = 'http://www.w3.org/2000/svg';
+// [C164 fix] campaign panel (HudMission.js): the rows the heading tape keeps clear of = those that stay for long
+// (objective, time left, air raid, boss bar; the first is the objective). The parley line and the 3 s notice under them
+// may cross the tape.
+const MISSION_ROWS = ['.smc-mission-obj', '.smc-mission-time', '.smc-mission-raid', '.smc-mission-boss'];
+const MISSION_TEXT = '.smc-mission-text';
 // radar / schematic signature mixing (change detection only; a collision just delays one repaint)
 const SIG_X = 73856093, SIG_Y = 19349663, SIG_F = 83492791, SIG_MOD = 2147483647;
 
@@ -64,11 +71,15 @@ export class GlassHud {
       // [C37] Venus glass: lock label, energy core, speedometer unit, the (inactive) cloak
       target: up(t('arena.glass.target')), energy: up(t('arena.glass.energy')), kmh: t('arena.glass.kmh'),
       cloak: up(t('arena.glass.cloak')),
+      armShield: up(t('arena.hud.armShield')), armShieldBroken: up(t('arena.hud.armShieldBroken')),   // [C172]
     };
+    this.compass = HUD_COMPASS.sides.map((side) => t(`arena.hud.compass.${side}`));   // [C164] from north clockwise
+    this.compassX = 0; this.compassY = 0;   // [C164] compassPoint result
     const p = sim.player;
     this.armLabels = p.arms.map((arm) => up(hudWeaponName(arm.weapon, 'glass')));   // [C70] part name
     this.armChars = this.armLabels.reduce((m, s) => Math.max(m, s.length), 0);   // [C70] longest label (hudFit armChars)
     this.armState = new Int32Array(p.arms.length);
+    this.shieldState = new Int16Array(p.arms.length);   // [C172] armShieldSteps per arm (-2 = read again)
     this.partState = new Int8Array(p.def.parts.length);
     // schematic bounds (front view)
     let minX = Infinity, maxX = -Infinity, maxY = 0;
@@ -101,7 +112,13 @@ export class GlassHud {
     this.S = 1;        // [C38] base canvas scale of the current draw (CSS px per unit x pixel ratio)
     this.sx = 0; this.sy = 0;   // sonarPoint result
     // [C32 QA] Defense: the heading tape moves below the Defense panel (top centre, HudDefense) instead of touching it
-    this.avoid = sim.defense ? parent.querySelector('.smc-def') : null;
+    // [C164 fix] campaign: off the mission panel's lasting rows. avoid = elements it keeps clear of (null = none)
+    const avoid = sim.defense ? [parent.querySelector('.smc-def')]
+      : sim.campaign ? MISSION_ROWS.map((row) => parent.querySelector(row)) : [];
+    this.avoid = avoid.some(Boolean) ? avoid.filter(Boolean) : null;
+    this.avoidText = !sim.defense && sim.campaign ? parent.querySelector(MISSION_TEXT) : null;
+    this.avoidKey = '';     // objective, shown rows and view of the last measure (campaign) ...
+    this.avoidHold = 0;     // ... and the lowest bottom with them (CSS px): see measureAvoid
     this.tapeDy = 0;
     this.triRect = { x: 0, y: 0, w: 0, h: 0, on: false };   // CSS px of the triangle's hit area
     this.layoutVersion = 0;
@@ -110,7 +127,7 @@ export class GlassHud {
     this.ro?.observe(this.canvas);
     // [C37, C32 QA fix] the Defense panel gets its final layout after this constructor (first Defense start): watch its
     // size too, and re-measure a few updates after every reset (no per-frame measuring)
-    if (this.avoid) this.ro?.observe(this.avoid);
+    if (this.avoid) for (const e of this.avoid) this.ro?.observe(e);   // [C164 fix] + the mission rows (wrapped, shown, hidden)
     this.avoidIn = 0;
     this.reset();
     this.resize();
@@ -122,8 +139,12 @@ export class GlassHud {
     const p = sim.player;
     this.armLabels = p.arms.map((arm) => String(hudWeaponName(arm.weapon, 'glass')).toLocaleUpperCase());   // as the constructor's up()
     this.armChars = this.armLabels.reduce((m, s) => Math.max(m, s.length), 0);
-    if (this.armState.length !== p.arms.length) this.armState = new Int32Array(p.arms.length);
+    if (this.armState.length !== p.arms.length) {
+      this.armState = new Int32Array(p.arms.length);
+      this.shieldState = new Int16Array(p.arms.length);
+    }
     this.armState.fill(-1);
+    this.shieldState.fill(-2);
     this.dirty = true;
   }
 
@@ -131,6 +152,7 @@ export class GlassHud {
     this.v = { heat: -1, hot: null, sh: -1, cap: -1, kx: -1, ky: -1, dx: -1, dy: -1, ps: -1, pw: -1, pm: -1,
       yaw: 1e9, legs: 1e9, radar: -1, lock: -1, lx: 1e9, ly: 1e9, lockOn: null };
     this.armState.fill(-1);
+    this.shieldState.fill(-2);
     this.partState.fill(-1);
     this.dirty = true;
     this.lastDraw = -Infinity;
@@ -138,13 +160,13 @@ export class GlassHud {
     this.avoidIn = this.cfg.tape.avoidRemeasure ?? 0;   // [C37] once more when the HUD has been laid out
   }
 
-  /** [C37] ResizeObserver: the canvas (view size) or the Defense panel (its final layout) changed */
+  /** [C37] ResizeObserver: the canvas (view size) or the Defense panel (its final layout) / a mission row changed */
   observed() {
     this.resize();
     this.remeasureAvoid();
   }
 
-  /** [C37] Measures the Defense panel again; a changed tape shift repaints */
+  /** [C37] Measures the Defense panel / the mission rows again; a changed tape shift repaints */
   remeasureAvoid() {
     if (!this.avoid) return;
     const before = this.tapeDy;
@@ -152,15 +174,34 @@ export class GlassHud {
     if (this.tapeDy !== before) this.dirty = true;
   }
 
-  /** Heading tape shift (drawing units) so it starts tape.avoidGap below the Defense panel; resize / new round only */
+  /**
+   * Heading tape shift (drawing units, hudFit.glassTapeShift) off the Defense panel / [C164 fix] the mission panel's
+   * lasting rows; resize / new round / a changed size of them only. Campaign: Hud.update refits when the shift changed.
+   */
   measureAvoid() {
-    const e = this.avoid;
+    const rows = this.avoid;
     this.tapeDy = 0;
-    if (!e || !this.canvas.isConnected) return;
-    const er = e.getBoundingClientRect();
-    if (er.height <= 0) return;
-    const bottom = (er.bottom - this.canvas.getBoundingClientRect().top) / this.k;
-    this.tapeDy = Math.max(0, bottom + this.cfg.tape.avoidGap - this.cfg.tape.y);
+    if (!rows || !this.canvas.isConnected) return;
+    const y = this.canvas.getBoundingClientRect().top;
+    let top = Infinity, bottom = -Infinity, shown = '';
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i].getBoundingClientRect();
+      if (r.height <= 0) continue;   // hidden / empty row
+      top = Math.min(top, r.top - y);
+      bottom = Math.max(bottom, r.bottom - y);
+      shown += `${i}|`;
+    }
+    if (shown === '') return;
+    if (this.avoidText) {
+      // the objective row may wrap and unwrap as its distance / counter changes: the tape keeps the lower place until
+      // the objective, the shown rows or the view change (it would jump up and down)
+      const key = `${shown}${this.w}x${this.h}|${this.avoidText.textContent}`;
+      if (key === this.avoidKey) bottom = Math.max(bottom, this.avoidHold);
+      this.avoidKey = key;
+      this.avoidHold = bottom;
+    }
+    const g = this.cfg;
+    this.tapeDy = glassTapeShift(g, this.sc, glassTextScale(g, this.sc, this.k) / this.sc, top / this.k, bottom / this.k);
   }
 
   /** Square military brackets (Earth lock) as inline SVG: corners + label above (drawing B / A lockBox) */
@@ -412,6 +453,8 @@ export class GlassHud {
     for (let i = 0; i < p.arms.length; i++) {
       const st = this.armSignature(p.arms[i], p.overheated, steps);
       if (st !== this.armState[i]) { this.armState[i] = st; d = true; }
+      const sh = armShieldSteps(p, i, HUD_ARM_SHIELD.steps);   // [C172]
+      if (sh !== this.shieldState[i]) { this.shieldState[i] = sh; d = true; }
     }
     const sig = this.radarSignature(aim.torsoYaw);
     if (sig !== v.radar) { v.radar = sig; d = true; }
@@ -609,9 +652,70 @@ export class GlassHud {
     ctx.fillText(text, x, y, maxW);
   }
 
+  /**
+   * [C164] Point of the tape line at `share` (-1 left end .. 1 right end) -> this.compassX / compassY; the Venus arc
+   * overrides it
+   */
+  compassPoint(share, cx, ty, halfW) {
+    this.compassX = cx + share * halfW;
+    this.compassY = ty;
+  }
+
+  /**
+   * [C164] Letters of the world directions sliding with the tape (tape.compass, HUD_COMPASS): placed by their angle, not
+   * by the ticks (45 deg lies between two of them); north = view yaw 0 (-z). They fade out before the tape's ends.
+   * Call inside the tape's group(); halfW = half width of the tape (drawing units).
+   */
+  drawCompass(cx, ty, glow, halfW) {
+    const ctx = this.ctx, g = this.cfg, T = g.tape, C = T.compass;
+    const turn = g.degPerTurn, n = this.compass.length;
+    const heading = (((this.v.yaw * T.tickDeg) / g.steps) % turn + turn) % turn;   // 0 .. 360, clockwise from north
+    const halfDeg = (T.tickDeg * (T.ticks - 1)) / 2;                             // angle shown on one half of the tape
+    const dy = C.above ? -C.gap : C.gap + HUD_COMPASS.capShare * C.size * this.tcomp;   // baseline (one for all letters)
+    const end = halfW - C.half * this.tcomp;
+    for (let i = 0; i < n; i++) {
+      const d = (((i * turn) / n - heading + 1.5 * turn) % turn) - turn / 2;     // -180 .. 180 from the view direction
+      if (d <= -halfDeg || d >= halfDeg) continue;
+      this.compassPoint(d / halfDeg, cx, ty, halfW);
+      const alpha = Math.min(1, (end - Math.abs(this.compassX - cx)) / C.fade);
+      if (alpha <= 0) continue;
+      const main = i % 2 === 0;
+      ctx.globalAlpha = g.opacity * alpha * (main ? 1 : C.minorAlpha);
+      this.label(this.compass[i], this.compassX, this.compassY + dy, main ? C.size : C.minorSize, main ? g.light ?? glow : glow);
+    }
+    ctx.globalAlpha = g.opacity;
+  }
+
   /** [C70] Widest an arm readout label may be (units, the box hudFit.glassArmBox reserves): the text is squeezed to it */
   armMaxW() {
     return 2 * glassArmLabelHalf(this.cfg, this.armChars, this.tcomp);
+  }
+
+  /**
+   * [C172] Durability row of arm i's shield under its readout at x (inside the arm's group()): the bar with its text on
+   * it; broken = an empty bar with the "shield broken" text until the shield has HP again. Nothing without a shield and
+   * for a lost arm (its readout says so already).
+   */
+  drawArmShield(i, x, glow) {
+    const st = this.shieldState[i];
+    if (st < 0 || this.armState[i] % 4 === 3) return;
+    const g = this.cfg, A = HUD_ARM_SHIELD.glass, f = this.tcomp;
+    const w = A.w * f, h = A.h * f, y = g.weapons.y + g.weapons.shieldDy;
+    this.shieldBar(x - w / 2, y, w, h, st / HUD_ARM_SHIELD.steps, glow);
+    this.ctx.globalAlpha = g.opacity;
+    const broken = st === 0;
+    this.label(broken ? this.text.armShieldBroken : this.text.armShield, x, y + h / 2 + A.size * A.baseShare * f, A.size,
+      broken ? g.red : g.light ?? glow, 'center', w - 2 * A.padX);
+  }
+
+  /** [C172] The shield row's bar filled to `share` (0 = only the empty track); the variants draw it in their own style */
+  shieldBar(x, y, w, h, share, glow) {
+    const ctx = this.ctx;
+    this.box(x, y, w, h, this.cfg.off);
+    if (share <= 0) return;
+    ctx.globalAlpha = this.cfg.opacity * HUD_ARM_SHIELD.glass.fillAlpha;
+    ctx.fillStyle = glow;
+    ctx.fillRect(x, y, w * share, h);
   }
 
   draw(aim) {
@@ -650,6 +754,7 @@ export class GlassHud {
     ctx.closePath();
     ctx.fillStyle = glow;
     ctx.fill();
+    this.drawCompass(cx, ty, glow, T.halfC);   // [C164]
 
     // [C38] left side (heat rail + energy triangle) and right side (shield rail + sonar + schematic), each scaled
     // around its rail at scale.anchorY ([C46] moved / scaled by the fit: sideGroup)
@@ -682,6 +787,7 @@ export class GlassHud {
         ctx.fillStyle = state === 1 ? g.hot : glow;
         ctx.fillRect(x - Wp.barW / 2, Wp.y + Wp.barGap, Wp.barW * fill, Wp.barH);
       }
+      this.drawArmShield(i, x, glow);   // [C172]
     }
     ctx.globalAlpha = 1;
   }

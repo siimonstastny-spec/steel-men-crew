@@ -113,13 +113,26 @@ export const SHIELD_FX = {
  */
 export const ACTIVE_HUD = {
   statusKeys: ['', 'ready', 'active', 'cooldown', 'busy', 'broken', 'heat'],   // index = ACT_STATUS
-  kindKeys: ['', 'flight', 'hopRun', 'charge', 'cloak'],                      // index = ACT_KIND
+  kindKeys: ['', 'flight', 'hopRun', 'charge', 'cloak', 'harpoon', 'blink'],  // index = ACT_KIND ([C180] harpoon, blink)
 };
 
 /** Sounds (ArenaAudio): existing data/sounds.json entries only, volume x */
 export const ACTIVE_SOUND = {
   thrust: 'shot.flame',         // take-off / hop / charge start
   thrustVolume: 0.45,
+  flightThrustVolume: 0.3,      // [C171] the same at a jetpack take-off: only the ignition, the jet loop carries on
+  // [C171] jet loop of a flying jetpack (src/audio/JetLoops.js, data/sounds.json loops.jetpack): level = x the sound's gain,
+  // rate = playback rate (pitch), tau = s time constant of the change (95 % after 3 x tau)
+  jet: {
+    climb: { level: 1, rate: 1.15, tau: 0.05 },      // full thrust ~0.15 s after the start
+    hover: { level: 0.5, rate: 1, tau: 0.2 },        // holds the height
+    fall: { level: 0.06, rate: 0.85, tau: 0.12 },    // free fall: nearly off until the landing
+    settleShare: 0.75,          // share of the climb's time from which it eases to the hover (the climb slows down there)
+    others: 2,                  // other flying mechs heard at once (the nearest ones)
+    takeOverShare: 0.7,         // a mech nearer than this x the farthest heard one takes its channel
+    heightM: 3,                 // m over the feet where the jets sound
+    watchSeconds: 0.25,         // no simulation tick for this long (pause, exit, cutscene): the loops go silent
+  },
   land: 'impact.ground',        // landing / a hard fall
   landVolume: 0.8,
   chargeHit: 'melee.hit',       // charge hit on a mech / monster

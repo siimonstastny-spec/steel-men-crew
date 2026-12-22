@@ -20,9 +20,12 @@
 
 import { clamp, lerp, wrapAngle } from './math.js';
 import { SIG, huntAtk } from './monsterSig.js';
-import { DEFENSE_VIEW } from '../config/arena.js';   // plain constants (no three.js): one source for the pose and its drawing
+import { DEFENSE_VIEW, ARENA_DEFENSE } from '../config/arena.js';   // plain constants (no three.js): one source for the pose and its drawing
 import { MONSTER_POSES } from './monsterPoseData.js';
 import { curlPoint, PIECE } from './monsterCurlShape.js';
+import { bipedBody, compileBiped, turnRate, BIPED_WALK_MOST } from './monsterBiped.js';   // [C162] two legs
+import { quadBody, compileQuad, carryHips, hopFree, hopTuck } from './monsterQuad.js';   // [C162] four legs, a bending back
+import { torsoBody, compileTorso } from './monsterTorso.js';   // [C162] an upright torso on four legs
 import { MOVE, MOVE_EXTRA, EX, playing, moveState, resetMove, compileMoves, moveOf, stepMove, addMoves } from './monsterMoves.js';   // [C158]
 
 const TAU = Math.PI * 2;
@@ -42,7 +45,8 @@ export const POSE_HUNT = Object.freeze({ BITE: 1, LEAP: 2 });
 export const FEET = Object.freeze({ GROUND: 0, BODY: 1, LEAP: 2, DEATH: 3 });
 
 /** Bones a weak spot can hang on, and the ones between it and the body */
-export const POSE_BONES = Object.freeze(['body', 'neck', 'head', 'jaw', 'neck2', 'head2', 'jaw2', 'armL', 'armR', 'tail', 'sac']);
+export const POSE_BONES = Object.freeze(['body', 'neck', 'head', 'jaw', 'neck2', 'head2', 'jaw2', 'armL', 'armR', 'tail', 'sac',
+  'spine', 'chest']);   // [C162]
 const NB = POSE_BONES.length;
 const B = {};
 for (let i = 0; i < NB; i++) B[POSE_BONES[i]] = i;
@@ -56,12 +60,13 @@ export const mix3 = (v, g1, g2) => lerp(lerp(v[0], v[1], g1), v[2], g2);
 
 const BEND_SECONDS = 0.2;     // [C158] bending down over a mech it holds, rising again
 const LONG_AGO = 1e6;
+const HIDE_MARGIN = ARENA_DEFENSE.hunter.signatures.hideMargin;   // [C166] = monsters.js hiddenY: the burrow's full depth
 
 export function createPoseState() {
   return Object.assign(moveState(), { id: 0, tick: -1, exact: false, t: 0, x: 0, z: 0, yaw: 0, speed: 0, turn: 0, vx: 0, vz: 0, run: false, dipV: 0, air: false,
     sig: 0, since: -1, calm: false, from: 0, to: 0, q0: 0, open: false, holdT: -1, freeT: LONG_AGO, holdPitch: 0,
     // the values the view interpolates (p... = one tick ago)
-    walk: 0, pWalk: 0, go: 0, phase: 0, pPhase: 0, c: 0, pC: 0, dip: 0, pDip: 0, grow: 1, pGrow: 1, q: 0, pQ: 0, phi: 0, pPhi: 0, y: 0, pY: 0,
+    walk: 0, pWalk: 0, gear: 0, pace: 0, pPace: 0, go: 0, phase: 0, pPhase: 0, c: 0, pC: 0, dip: 0, pDip: 0, grow: 1, pGrow: 1, q: 0, pQ: 0, phi: 0, pPhi: 0, y: 0, pY: 0,
     look: new Float64Array(4), pLook: new Float64Array(4) });   // yaw / pitch of head 1 and head 2
 }
 
@@ -70,7 +75,7 @@ export function resetPose(ps, id, slot, x, z, yaw, y) {
   ps.id = id; ps.tick = -1; ps.exact = false; ps.t = 0; ps.x = x; ps.z = z; ps.yaw = yaw;
   ps.speed = 0; ps.turn = 0; ps.vx = 0; ps.vz = 0; ps.run = false; ps.dipV = 0; ps.air = false;
   ps.sig = 0; ps.since = -1; ps.calm = false; ps.from = 0; ps.to = 0; ps.q0 = 0; ps.open = false; ps.holdT = -1; ps.freeT = LONG_AGO; ps.holdPitch = 0;
-  ps.walk = 0; ps.go = 0; ps.phase = slot * SLOT_PHASE * TAU; ps.c = slot * SLOT_PHASE; ps.dip = 0; ps.grow = 1; ps.q = 0; ps.phi = 0; ps.y = y;
+  ps.walk = 0; ps.gear = 0; ps.pace = 0; ps.go = 0; ps.phase = slot * SLOT_PHASE * TAU; ps.c = slot * SLOT_PHASE; ps.dip = 0; ps.grow = 1; ps.q = 0; ps.phi = 0; ps.y = y;
   ps.look.fill(0);
   resetMove(ps);
   settlePose(ps);
@@ -78,15 +83,35 @@ export function resetPose(ps, id, slot, x, z, yaw, y) {
 
 /** The last tick's values = the current ones: nothing to interpolate (a network client steps the pose with its frames) */
 export function settlePose(ps) {
-  ps.pWalk = ps.walk; ps.pPhase = ps.phase; ps.pC = ps.c; ps.pDip = ps.dip; ps.pGrow = ps.grow; ps.pQ = ps.q; ps.pPhi = ps.phi; ps.pY = ps.y;
+  ps.pWalk = ps.walk; ps.pPace = ps.pace; ps.pPhase = ps.phase; ps.pC = ps.c; ps.pDip = ps.dip; ps.pGrow = ps.grow; ps.pQ = ps.q; ps.pPhi = ps.phi; ps.pY = ps.y;
   for (let i = 0; i < 4; i++) ps.pLook[i] = ps.look[i];
 }
 
 // ------------------------------------------------------------------------------------------------ formulas shared with the view
 
-/** Trot / gallop share (0..1 each) at walk share `walk` -> L.g1 / L.g2 (L.gaitAt null = always walk); returns L */
-export function mixGait(L, walk) {
+const GEAR_UP = 0.04, GEAR_DOWN = 0.14;   // [C162] a quad (a biped with anim.animal.gears) goes over to the faster gait at gaitAt + UP, back only at gaitAt - DOWN (walk share)
+const GEAR_SECONDS = 0.6;                 // ... and takes this long from one gait to the next (shorter: the legs jerk, their beats shift too fast)
+/**
+ * [C162] The gait a four-legged one with a bending back is in: o.gear = the one it goes for (0 walk, 1 trot, 2 gallop), o.pace = where
+ * it is between them (0..2). The two thresholds lie apart: a speed that wavers (a queue, a shove) does not make it change to and fro,
+ * and it never stays in a mixture of two gaits. Simulation and view (a monster without a pose state)
+ */
+export function stepPace(o, L, walk, dt) {
+  if (!(L.quad || (L.biped && L.biped.gears)) || !L.gaitAt) return;
+  for (let g = 0; g < 2; g++) {
+    if (o.gear === g && walk > L.gaitAt[g] + GEAR_UP) o.gear = g + 1;
+  }
+  for (let g = 1; g >= 0; g--) {
+    if (o.gear === g + 1 && walk < L.gaitAt[g] - GEAR_DOWN) o.gear = g;
+  }
+  const most = dt / GEAR_SECONDS;
+  o.pace += clamp(o.gear - o.pace, -most, most);
+}
+
+/** Trot / gallop share (0..1 each) at walk share `walk` -> L.g1 / L.g2 (L.gaitAt null = always walk); returns L. [C162] quad: by pace */
+export function mixGait(L, walk, pace = 0) {
   if (!L.gaitAt) { L.g1 = 0; L.g2 = 0; return L; }
+  if (L.quad || (L.biped && L.biped.gears)) { L.g1 = smooth(clamp(pace, 0, 1)); L.g2 = smooth(clamp(pace - 1, 0, 1)); return L; }
   const b = Math.max(1e-3, G.gaitBlend);
   L.g1 = smooth(clamp((walk - L.gaitAt[0] + b) / (2 * b), 0, 1));
   L.g2 = smooth(clamp((walk - L.gaitAt[1] + b) / (2 * b), 0, 1));
@@ -182,6 +207,10 @@ export function gaitBody(F, phase, walk, ix, px, py, pz, pr) {
   }
 }
 
+const BIPED_FADE = 0.7;       // [C162] setting off restarts the clock: large motions may come in only after that
+/** [C162] Share of the walk's body motion at the smoothed walk share go (ps.go): simulation and view */
+export const fadeOf = (L, go) => smooth(clamp(go / (L.biped || L.quad || L.torso ? BIPED_FADE : G.fadeWalk), 0, 1));
+
 const _sway = new Float64Array(3);
 /**
  * [C153] wave5 (one leg at a time): where the body is at the clock c -> x, z (unit), lean (-1 .. 1). It starts to move away
@@ -206,6 +235,8 @@ export function swayOf(L, c) {
  * compiled legs (compileLimbs, or the record here), g2 = gallop share, has = which bones there are (index as ix)
  */
 export function limbBody(L, c, fade, walk, lean, g2, has, ix, px, py, pz, pr) {
+  if (L.biped) { bipedBody(L, c, fade, walk, L.g1, has, ix, px, py, pz, pr); return; }   // [C162] (L.g1: mixGait before)
+  if (L.quad) { quadBody(L, c, fade, walk, L.g1, g2, has, ix, px, py, pz, pr); return; }
   const w1 = TAU * c;
   const beat = (1 - g2) * Math.cos(L.beats * w1) + g2 * Math.cos(w1);
   py[ix.body] += -L.bob * fade * (1 + 2 * g2) * (0.5 + 0.5 * beat);
@@ -233,6 +264,7 @@ export function limbBody(L, c, fade, walk, lean, g2, has, ix, px, py, pz, pr) {
     py[ix.sac] += L.sac.bob * fade * Math.cos(2 * w1 - L.sac.lag);
     pz[ix.sac] += L.sac.roll * fade * Math.sin(w1 - L.sac.lag);
   }
+  if (L.torso) torsoBody(L, c, fade, has, ix, px, pz, pr);   // [C162]
 }
 
 /**
@@ -240,14 +272,15 @@ export function limbBody(L, c, fade, walk, lean, g2, has, ix, px, py, pz, pr) {
  * turn = smoothed speed, share = ps.go's goal, w = metres per unit. Setting off, one group of legs steps at once.
  */
 function stepClock(ps, L, yaw, w, walk, share, slot, dt) {
-  mixGait(L, walk);
+  stepPace(ps, L, walk, dt);
+  mixGait(L, walk, ps.pace);
   const speed = Math.sqrt(ps.vx * ps.vx + ps.vz * ps.vz), all = speed + ps.turn * L.ring * w;
   const duty = mix3(L.duty, L.g1, L.g2);
   let stride = mix3(L.stride, L.g1, L.g2) * L.strideScale * lerp(G.strideMin, 1, share) * w;
   const ahead = Math.abs(ps.vx * Math.sin(yaw) + ps.vz * Math.cos(yaw)) / Math.max(1e-3, all);
   const side = Math.max(G.strideShort * stride, (2 * L.room * G.roomShare * w) / duty);
   if (side < stride) stride = lerp(side, stride, ahead * ahead);
-  const rate = Math.min(G.stepHzMax, all / Math.max(1e-3, stride));
+  const rate = Math.min(G.stepHzMax, Math.max(all / Math.max(1e-3, stride), turnRate(L.biped, ps.turn)));   // as MonsterFeet
   const moving = rate > G.stepHzMin;
   if (moving && ps.go < G.startStill && !ps.run) {
     ps.c = Math.floor(ps.c) + mix3(L.legs[slot & 1].off, L.g1, L.g2) + duty;
@@ -306,11 +339,31 @@ export function bodyMove(m, type, st, k, hv, out, holdT = -1, freeT = LONG_AGO) 
     out.fwd = lerp(out.fwd, hv.pin.holdThrustShare * m.radius, e);
     out.tilt -= hv.pin.holdTiltDeg * DEG * e;
   }
-  // [C112] nose down while it goes under / comes up
-  if (m.y < 0 && (m.sig === SIG.BURROW_DIG || m.sig === SIG.DIVE_SINK || m.sig === SIG.BURROW_SURFACE)) {
-    out.tilt -= (hv.sig ? hv.sig.sinkTiltDeg : 0) * DEG;
-  }
+  // [C112] nose down while it sinks into the sea
+  if (m.y < 0 && m.sig === SIG.DIVE_SINK) out.tilt -= (hv.sig ? hv.sig.sinkTiltDeg : 0) * DEG;
+  // [C166] the burrow: head first in, mouth first out (burrowTilt)
+  else if (m.y < 0 && (m.sig === SIG.BURROW_DIG || m.sig === SIG.BURROW_SURFACE) && hv.sig) out.tilt += burrowTilt(m, hv.sig);
   return out;
+}
+
+/**
+ * [C166] Pitch (rad, + = nose up) of a burrowing body by its depth share d = -m.y / (its height + hideMargin; the depth the
+ * simulation hides it at, monsters.js hiddenY): digging in it tips nose down by d = digTiltIn and levels out again from
+ * digTiltLevel (its back end follows it into the hole); coming up it tips nose up over riseTiltIn from the bottom and
+ * levels out above riseTiltLevel.
+ * The body turns about its front feet (the model's origin), so the head goes first and the hind legs last both ways.
+ */
+function burrowTilt(m, c) {
+  const deep = m.height + HIDE_MARGIN;
+  const d = deep > 0 ? clamp(-m.y / deep, 0, 1) : 0;
+  if (m.sig === SIG.BURROW_DIG) {
+    const inn = smooth(clamp(d / Math.max(1e-3, c.digTiltIn), 0, 1));
+    const out = smooth(clamp((d - c.digTiltLevel) / Math.max(1e-3, 1 - c.digTiltLevel), 0, 1));
+    return -c.digTiltDeg * DEG * inn * (1 - out);
+  }
+  // [C166 QA] from the bottom (the dig's end: level) the nose comes up over riseTiltIn: no snap at its first tick
+  const up = smooth(clamp((1 - d) / Math.max(1e-3, c.riseTiltIn), 0, 1));
+  return c.riseTiltDeg * DEG * up * smooth(clamp(d / Math.max(1e-3, c.riseTiltLevel), 0, 1));
 }
 
 /** [C109] How far the attack pose of a holding monster is in (chewing), t = s since it took hold; t < 0 = the middle of it */
@@ -374,8 +427,10 @@ export function limbCarry(L, st, k, rises, curling, a, legs, ball, hp, out) {
 
 /** [C158] A move lowers the body on its standing feet (ca = limbCarry's out; ex = addMoves' extras; ex.fwd: 0 off the ground) */
 export function moveBody(L, ex, ca) {
-  if (ca.mode !== FEET.GROUND) { ex[EX.FWD] = 0; return; }
+  const hop = ex[EX.HOP];
+  if (ca.mode !== FEET.GROUND && !(hop > 0)) { ex[EX.FWD] = 0; return; }
   ca.low = Math.min(ca.low + Math.max(0, ex[EX.LOW]) * L.hipY, L.lowMost);
+  if (hop > 0) { ca.free = Math.max(ca.free, hopFree(hop)); ca.tuck = Math.max(ca.tuck, hopTuck(hop)); }   // [C162]
 }
 
 /** [C153] Body on its legs: a damped spring (sp.dip unit, sp.dipV) kicked down by footfalls / landings, one step of dt */
@@ -484,7 +539,9 @@ export const chewOf = (hv) => (hv && hv.pin ? hv.pin.chewHz : 0);
 let forcedSig = -1;   // poseBound: the time in the signature's track, whatever the state says
 /** What monster m plays in state st at its share k -> monsterMoves.js `playing`; calm, holdT, since = its pose state's */
 export function playMove(F, m, type, at, st, k, calm, holdT, chewHz, since, strikeSeconds) {
-  moveOf(F, st === S.WINDUP ? 0 : st === S.ATTACK ? 1 : st === S.RECOVER ? 2 : -1, k, at ? at.hunt : 0, calm, st === S.BITE_HOLD, holdT,
+  // [C162] a Defense type has one attack: from near = its `bite` track (kind of HUNT_ATTACK: 1), else `ranged` (3)
+  const kind = at ? at.hunt : type.hunt ? 0 : type.attack.kind === 'melee' ? 1 : 3;
+  moveOf(F, st === S.WINDUP ? 0 : st === S.ATTACK ? 1 : st === S.RECOVER ? 2 : -1, k, kind, calm, st === S.BITE_HOLD, holdT,
     chewHz, m.slot, m.sig | 0, since, type.sig, strikeSeconds);
   if (forcedSig >= 0) { playing.mv = MOVE.SIG; playing.u = forcedSig; playing.own = true; }
   return playing;
@@ -514,7 +571,7 @@ export function stepPose(ps, F, sim, m, type, size, x, z, yaw, dt) {
   const rate = 1 - Math.exp(-dt * SPEED_SMOOTH_PER_SEC);
   if (dt > 0 && !jump && st !== S.LEAP) ps.speed += (moved / dt - ps.speed) * rate;
   const ref = Math.max(1e-3, (m.speed || type.speed) * DEFENSE_VIEW.speedRefShare);
-  ps.walk = clamp(ps.speed / ref, 0, 1);
+  ps.walk = clamp(ps.speed / ref, 0, F.limbs && F.limbs.biped ? BIPED_WALK_MOST : 1);
   ps.grow = m.spawnTick >= 0 ? growthOf((sim.tick - m.spawnTick) * sim.dt) : 1;
   const H = m.height * size * ps.grow;
   const sig = m.sig | 0;
@@ -590,6 +647,12 @@ export function compileRecord(rec, width = 1) {
     for (const p of POSES) if (b[p]) { poses[p].x[i] = b[p][0] * DEG; poses[p].z[i] = b[p][1] * DEG; }
   }
   const L = rec.limbs ? Object.assign({ gaitAt: null, g1: 0, g2: 0, armSwing: 0, armLift: 0, sac: null }, rec.limbs) : null;
+  if (L) L.biped = L.biped ? compileBiped(L.biped, (name) => (has[B[name]] ? B[name] : -1)) : null;   // [C162]
+  if (L && L.torso) L.torso = compileTorso(L.torso, (name) => (has[B[name]] ? B[name] : -1));   // [C162]
+  if (L && L.quad) {
+    L.quad = compileQuad(L.quad, (name) => (has[B[name]] ? B[name] : -1), rec.bones);
+    L.legs = L.legs.map((l) => Object.assign({}, l, { H: new Float64Array(3) }));
+  }
   const an = rec.animal ? Object.assign({ g1: 0, g2: 0 }, rec.animal) : null;
   let C = null;
   if (rec.curl) {
@@ -611,9 +674,9 @@ export function compileRecord(rec, width = 1) {
 /**
  * The pose of a monster type (defenseWorld.js prepareMonster): the family's record + its weak spots as points on bones.
  * R = sim.rules.defense. null = no record / no weak spot: the spots stay in the rest pose (raycast.js).
+ * [C162] rec = another record than the generated one (dev pages: a model that is not in the game yet)
  */
-export function prepareTypePose(type, familyId, R) {
-  const rec = MONSTER_POSES[familyId];
+export function prepareTypePose(type, familyId, R, rec = MONSTER_POSES[familyId]) {
   if (!rec || type.weakSpots.length === 0) return null;
   const ratio = type.radius / type.height;
   const width = clamp(ratio / rec.footprint, DEFENSE_VIEW.widthMin, DEFENSE_VIEW.widthMax);
@@ -653,8 +716,8 @@ export function restSag(L, body, bx, by, bz, rx, ry, rz, back) {
   const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry), cz = Math.cos(rz), sz = Math.sin(rz);
   let drop = 0;
   for (let i = 0; i < L.legs.length; i++) {
-    const l = L.legs[i];
-    let x = l.P[0] - body[0], y = l.P[1] - body[1], z = l.P[2] - body[2], t = x * cz - y * sz;
+    const l = L.legs[i], P = l.H || l.P;   // [C162] H = the shoulder on a bent trunk (carryHips)
+    let x = P[0] - body[0], y = P[1] - body[1], z = P[2] - body[2], t = x * cz - y * sz;
     y = x * sz + y * cz; x = t;
     t = x * cy + z * sy; z = z * cy - x * sy; x = t;
     t = y * cx - z * sx; z = y * sx + z * cx;
@@ -720,10 +783,11 @@ export function spotAt(m, type, size, k, ahead, out) {
     addMoves(F, ps, m.sig | 0, since, type.sig, P.strikeSeconds, ahead, _px, _pz, _pr, _ex);
   }
   if (L) {
-    const fade = smooth(clamp(ps.go / G.fadeWalk, 0, 1));
+    const fade = fadeOf(L, ps.go);
     const ca = limbCarry(L, real, share, ps.grow < 1 || real === S.EMERGE || m.y < 0, m.sig === SIG.ROLL_CURL, a, C ? C.legs : 0, -1, hp, _ca);
     if (F.moves) moveBody(L, _ex, ca);
-    mixGait(L, walk);
+    if (_ex[EX.HOP] !== 0 || _ex[EX.AHEAD] !== 0) { hp.lift += Math.max(0, _ex[EX.HOP]) * H; hp.fwd += _ex[EX.AHEAD] * W; }   // [C162]
+    mixGait(L, walk, ps.pace);
     limbBody(L, ps.c, fade, walk, F.lean, L.g2, F.has, B, _px, _py, _pz, _pr);
     _px[B.body] += ca.tilt;
     stands = 1 - ca.free;
@@ -755,8 +819,9 @@ export function spotAt(m, type, size, k, ahead, out) {
 
   if (stands > 0) {   // [C153] a body leaning on standing feet sags
     const b = B.body * 3;
+    if (L.quad) carryHips(L, F.has, B, _px, _py, _pz, _pr);   // [C162]
     _bp[0] = F.at[b]; _bp[1] = F.at[b + 1]; _bp[2] = F.at[b + 2];
-    const back = real === S.BITE_HOLD ? 0 : hp.fwd / W;   // holding a mech the feet have followed
+    const back = real === S.BITE_HOLD ? 0 : hp.fwd / W - _ex[EX.AHEAD];   // holding a mech / after a hop the feet have followed
     bodyY -= stands * restSag(L, _bp, bodyX, bodyY + _py[B.body], bodyZ, _px[B.body], _pr[B.body], _pz[B.body], back);
   }
 
@@ -833,9 +898,10 @@ export function poseBound(type) {
     resetPose(ps, -1, 0, 0, 0, 0, 0);
     ps.look[0] = ps.look[2] = ((i % 3) - 1) * look; ps.look[1] = ps.look[3] = (Math.floor(i / 3) - 1) * nod;
     for (const walk of [0, 1]) {
-      ps.walk = walk; ps.go = walk;
-      for (let p = 0; p < (F.limbs || walk === 0 ? 1 : BOUND_PHASES); p++) {
+      ps.walk = walk; ps.go = walk; ps.pace = 2 * walk;
+      for (let p = 0; p < ((F.limbs && !F.limbs.biped && !F.limbs.quad && !F.limbs.torso) || walk === 0 ? 1 : BOUND_PHASES); p++) {
         ps.phase = (p / BOUND_PHASES) * TAU;
+        if (F.limbs && (F.limbs.biped || F.limbs.quad || F.limbs.torso)) ps.c = p / BOUND_PHASES;   // [C162] its head is far from the hips
         m.sig = 0; m.atk = -1; m.state = S.WALK; m.timer = 0;
         probe();
         for (let j = 0; j < list.length; j++) {

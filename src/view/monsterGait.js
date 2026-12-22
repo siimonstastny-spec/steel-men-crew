@@ -24,7 +24,10 @@
 // and the breathing are only the look here (dev/weakspot-pose-test.html measures that they stay small).
 
 import { MONSTER_BONES } from './assets/monsterShapes.js';
-import { FEET, mixGait, springStep, landKick, lookStep, swayOf, limbBody, restSag } from '../sim/monsterPose.js';
+import { FEET, mixGait, stepPace, springStep, landKick, lookStep, swayOf, limbBody, restSag, fadeOf } from '../sim/monsterPose.js';
+import { compileBiped, turnRate, BIPED_WALK_MOST } from '../sim/monsterBiped.js';   // [C162]
+import { compileQuad, quadBody, carryHips } from '../sim/monsterQuad.js';   // [C162] four legs, a bending back
+import { compileTorso } from '../sim/monsterTorso.js';   // [C162] an upright torso on four legs
 
 export { FEET };
 
@@ -46,6 +49,33 @@ const STYLES = ['mammal', 'sprawl', 'spider'];
 const DEFAULT_GAIT = { 4: 'walk4', 5: 'wave5', 6: 'tripod', 8: 'wave8' };
 const BEATS = { walk4: 2, tripod: 2, wave8: 4, wave5: 5 };   // footfall beats per cycle (body bob)
 const SOLO_GAIT = 'wave5';   // one foot in the air at a time, legs without a partner: the body sways by the legs (swayOf)
+// ---- [C162] two legs (docs/notes/c162-gait.md): the left foot lands at 0, the right one at half of the cycle
+const BIPED_GAIT = 'walk2';
+const BIPED_OFFSETS = { legL: 0, legR: 0.5 };
+/** The foot over one cycle (deg; anim.animal.foot may give its own): the heel comes off the ground from this share of the
+ *  stance on, up to `off` when it lifts; folds by `fold` in the first part of the swing; lands on the heel, the toes `up` */
+const FOOT = { from: 0.55, off: 32, fold: 48, up: 14 };
+const FOLD_AT = 0.22, LEVEL_AT = 0.7;   // shares of the swing: most folded, level again
+const ROLL_DOWN = 0.09;      // after landing on the heel the sole is flat after this share of the cycle (at least ROLL_SECONDS)
+const ROLL_SECONDS = 0.12;
+const TOE_BEND = 55 * Math.PI / 180;   // a lifted heel bends the toes up to this, then the whole foot goes over them
+const TOE_DROOP = 0.45;      // in the air they follow the foot's fold by this share less
+// the cape (a tail under the chest): hangs down whatever the chest does, blown back by walking, kept behind the legs
+const CAPE = { hz: 0.45, damp: 0.55, back: 4, wind: 9, flow: 5, flowHz: 0.4, flowLag: 0.8, clear: 0.02, hem: 0.08, over: 0.02, turn: 0.25, turnMax: 0.35,
+  push: 8,        // rad per s: pushed out of the legs / the ground at most this fast
+  onBack: 5 * Math.PI / 180,   // its first link at most this much nearer to the back than at rest (the model's shoulder blades)
+  calf: 0.23, kneel: [0.12, 0.45],  // height of a kneeling one's calves and heels; dying: (low) from standing to kneeling
+  lie: 0.67 };    // dying: from here on (low) it comes down along the back
+const CAPE_LINKS = 3;
+/** [C162] four legs with toes: as FOOT per pair (anim.animal.legs.F / B .foot may give its own); they land on the ball */
+const QUAD_FOOT = { F: { from: 0.6, off: 24, fold: 62, up: 0 }, B: { from: 0.45, off: 30, fold: 34, up: 0 } };
+const FIT_STANCE = 8;        // steps from landing to lift when the strides are fitted to a bending back ...
+const FIT_ROOM = 0.015;      // ... with this share of the hip height to spare (breath, weight shift, the springs)
+const TAIL_LINK_LATER = 0.14;   // cycles: every link of its tail follows the one before this much later
+const CATCH_UP = 0.25;      // the feet's clock runs at most this share faster / slower until it is the simulation's again
+const STAND_SHIFT = 0.45;    // standing on one foot for a moment: this share of the walk's weight shift (the weak spot does not know of it)
+const SHOULDER_BREATH = 1.2 * Math.PI / 180;
+const HEEL_BAND = 0.012;    // points of a foot this near its sole can be the heel (unit)
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, k) => a + (b - a) * k;
@@ -53,6 +83,7 @@ const smooth = (k) => k * k * (3 - 2 * k);
 const mix3 = (v, g1, g2) => lerp(lerp(v[0], v[1], g1), v[2], g2);
 const frac = (x) => x - Math.floor(x);
 const wrap = (a) => a - TAU * Math.round(a / TAU);
+const halfTurn = (c) => c - Math.round(c);   // cycles -> -0.5 .. 0.5
 const def = (v, d) => (v === undefined || v === null ? d : v);
 const list3 = (v, d) => (Array.isArray(v) ? [def(v[0], d), def(v[1], def(v[0], d)), def(v[2], def(v[1], def(v[0], d)))]
   : [def(v, d), def(v, d), def(v, d)]);
@@ -125,7 +156,8 @@ function soleOf(l, pts) {
   for (const p of pts || []) all.push([(p[0] - l.W[0]) * l.ohx + (p[2] - l.W[2]) * l.ohz, p[1] - l.W[1]]);
   let at = all[0];
   for (const p of all) if (p[1] < at[1] || (p[1] === at[1] && p[0] > at[0])) at = p;
-  const s = { t: [at[0]], y: [at[1]], a: [0], g: [at[0] - l.ot], d: at[1] - l.oy, n: 1 };
+  const s = { t: [at[0]], y: [at[1]], a: [0], g: [at[0] - l.ot], d: at[1] - l.oy, n: 1, ht: at[0], hy: at[1] };
+  for (const p of all) if (p[1] < at[1] + HEEL_BAND && p[0] < s.ht) { s.ht = p[0]; s.hy = p[1]; }   // [C162] the heel: the rear end of the sole
   for (;;) {
     let next = null, a = Math.PI / 2 - 1e-3;
     for (const p of all) {
@@ -152,13 +184,14 @@ function soleOf(l, pts) {
 export function compileLimbs(an, bones, gc, tips) {
   const legs = [];
   const spec = an.legs || {};
-  for (const [pair, infix] of LEG_PAIRS) {
+  const two = an.gait === BIPED_GAIT;   // [C162]
+  for (const [pair, infix] of two ? LEG_PAIRS.slice(0, 1) : LEG_PAIRS) {
     for (const S of ['L', 'R']) {
       const nl = `leg${infix}${S}`, ns = `shin${infix}${S}`, np = `paw${infix}${S}`;
       if (!bones[nl] || !bones[ns]) continue;
       const sp = spec[pair] || {};
       const style = STYLES.indexOf(sp.style) >= 0 ? sp.style : 'mammal';
-      const fore = pair === 'F';
+      const fore = pair === 'F' && !two;   // two legs are hind legs: the knee bends to the front
       const P = bones[nl].at, K = bones[ns].at;
       const side = P[0] < 0 || (P[0] === 0 && S === 'L') ? -1 : 1;
       const paw = !!bones[np];
@@ -166,7 +199,9 @@ export function compileLimbs(an, bones, gc, tips) {
       let F;       // the point that stands on the ground
       if (paw) {
         W = bones[np].at;
-        const toe = def(sp.toe, Array.isArray(an.toe) ? an.toe[fore ? 0 : 1] : an.toe);
+        // [C162] toes with a joint of their own: the foot stands on the ball under it
+        const joint = bones[`toe${infix}${S}`], ball = joint ? [side * (joint.at[0] - W[0]), W[2] - joint.at[2]] : undefined;
+        const toe = def(sp.toe, Array.isArray(an.toe) ? an.toe[fore ? 0 : 1] : def(an.toe, ball));
         const out = Array.isArray(toe) ? def(toe[0], 0) : 0, ahead = Array.isArray(toe) ? def(toe[1], 0) : def(toe, 0);
         F = [W[0] + side * out, 0, W[2] - ahead];
       } else {
@@ -191,27 +226,38 @@ export function compileLimbs(an, bones, gc, tips) {
       const off = offsetOf(an, gc, nl);
       legs.push({
         name: nl, pair, side, fore, style, paw, leg: B[nl], shin: B[ns], pawBone: paw ? B[np] : -1,
-        P, W, F, L1, L2, reach: Math.max((L1 + L2) * gc.reach, Math.min(L1 + L2, len(sub(W, P)))),   // a rest leg may be straight
+        P, W, F, L1, L2, reach: Math.max((L1 + L2) * def(sp.reach, gc.reach),Math.min(L1 + L2, len(sub(W, P)))),   // a rest leg may be straight
          dMin: Math.abs(L1 - L2) + 1e-4,
         e1, n0, thigh: rest(sub(K, P)), shank: rest(sub(W, K)),
         oy: o[1], ot: oh, ohx: oh > 1e-4 ? o[0] / oh : 0, ohz: oh > 1e-4 ? o[2] / oh : -1,
         fold: def(sp.fold, Array.isArray(an.fold) ? an.fold[fore ? 0 : 1] : def(an.fold, 0)) * RAD,
-        lift: list3(def(sp.lift, an.lift), 0.05), off, sole: null, heel: 0,
+        lift: list3(def(sp.lift, an.lift), 0.05), off, sole: null, heel: 0, two, toe: -1, T: null, tt: 0, tipLen: 0, rho: 0,
       });
       const l = legs[legs.length - 1];
       l.sole = soleOf(l, paw && tips ? tips[np] : null);
       // the heel lifts at most until the ankle stands above the foremost claw
       if (paw) l.heel = Math.max(gc.pawRollDeg * RAD, -Math.atan2(l.sole.t[l.sole.n - 1], -l.sole.y[l.sole.n - 1]));
       l.ankle0 = ankleFrom(l, 0); l.ankle1 = paw ? ankleFrom(l, l.heel) : null;   // [C157]
+      const nt = `toe${infix}${S}`;   // [C162]
+      l.toe = paw && bones[nt] && bones[nt].parent === np ? B[nt] : -1;
+      if (l.toe >= 0) {
+        l.T = sub(bones[nt].at, W); l.tt = l.T[0] * l.ohx + l.T[2] * l.ohz;   // the joint against the paw pivot, along the foot
+        l.tipLen = Math.max(EPS, ...((tips && tips[nt]) || []).map((p) => (p[0] - W[0]) * l.ohx + (p[2] - W[2]) * l.ohz - l.tt));
+        l.heel = Math.max(l.heel, -TOE_BEND);
+        l.ankle1 = ankleFrom(l, l.heel);
+      }
+      if (two) l.off = list3(BIPED_OFFSETS[nl], 0);
     }
   }
-  if (legs.length < 4) return null;
+  if (legs.length < (two ? 2 : 4)) return null;
   const n = legs.length;
   const gait = gaitOf(an, n);
   const meanZ = legs.reduce((s, l) => s + l.F[2], 0) / n;
   for (const l of legs) l.aft = Math.sign(l.F[2] - meanZ);
-  const solo = gait === SOLO_GAIT;
-  if (solo) {
+  const solo = gait === SOLO_GAIT || two;
+  if (two) {   // [C162] the weight goes over the standing foot: away from the lifted one
+    for (const l of legs) { l.sx = -l.side * def(an.shift, 0.02); l.sz = 0; l.sr = l.side; }
+  } else if (solo) {
     const meanX = legs.reduce((s, l) => s + l.F[0], 0) / n;
     const wide = Math.max(EPS, ...legs.map((l) => Math.abs(l.F[0] - meanX)));
     for (const l of legs) {
@@ -228,7 +274,7 @@ export function compileLimbs(an, bones, gc, tips) {
     ring: legs.reduce((s, l) => s + Math.hypot(l.F[0], l.F[2]), 0) / n,          // the feet's mean distance (turning)
     legLen: legs.reduce((s, l) => s + l.L1 + l.L2, 0) / n,
     stride: list3(an.stride, 0.6), duty: list3(an.duty, n === 4 ? 0.65 : n === 6 ? 0.6 : 0.75),
-    gaitAt: Array.isArray(an.gaitAt) && n === 4 ? an.gaitAt : null,
+    gaitAt: Array.isArray(an.gaitAt) && (n === 4 || two) ? an.gaitAt : null,
     bob: def(an.bob, 0.01), roll: def(an.roll, 0) * RAD, yaw: def(an.yaw, 0) * RAD, pitch: def(an.pitch, 0) * RAD,
     headNod: def(an.headNod, 0) * RAD, headYaw: def(an.headYaw, 0), tailYaw: def(an.tailYaw, 0) * RAD,
     tailLift: def(an.tailLift, 0) * RAD, armSwing: def(an.armSwing, 0) * RAD,
@@ -239,7 +285,29 @@ export function compileLimbs(an, bones, gc, tips) {
     body: bones.body.at, has: BONES_OF(bones), crouch: 0, strideScale: 1,
     g1: 0, g2: 0,
   };
-  if (solo) for (let i = 0; i < 3; i++) L.duty[i] = Math.max(L.duty[i], 1 - 1 / n);   // a shorter stance = two feet up
+  L.biped = null;
+  if (two) {   // [C162]
+    L.biped = compileBiped(an, (name) => (bones[name] && B[name] !== undefined ? B[name] : -1));
+    L.yaw = L.biped.pelvisYaw; L.roll = L.biped.pelvisRoll;   // how the hips move, for fitStride
+    L.foot = Object.assign({}, FOOT, an.foot);
+    L.cape = capeOf(bones);
+  } else if (solo) for (let i = 0; i < 3; i++) L.duty[i] = Math.max(L.duty[i], 1 - 1 / n);   // a shorter stance = two feet up
+  L.torso = !two && an.torso && bones.spine && bones.chest   // [C162] a centaur: all legs hang on the body, the torso stands on it
+    ? compileTorso(an, (name) => (bones[name] && B[name] !== undefined ? B[name] : -1)) : null;
+  L.quad = null;
+  if (!two && n === 4 && bones.spine && bones.chest && !L.torso) {   // [C162] a back that bends: the fore legs hang on the chest
+    L.quad = compileQuad(an, (name) => (bones[name] && B[name] !== undefined ? B[name] : -1), bones);
+    L.yaw = L.quad.pelvisYaw; L.roll = L.quad.pelvisRoll;
+    L.tailWave = def(an.tailWave, 0) * RAD;
+    for (const l of legs) l.foot = Object.assign({}, QUAD_FOOT[l.pair], (spec[l.pair] || {}).foot);
+  }
+  // where the hip is as if the body had not turned: carryHips puts the shoulders there; every other rig: where it is at rest.
+  // on = the bone that carries it (MonsterDeath)
+  for (const l of legs) {
+    l.H = L.quad ? new Float64Array(l.P) : l.P;
+    l.on = L.quad && l.fore ? B[l.side < 0 ? 'clavL' : 'clavR'] : B.body;
+    if (L.quad && l.fore && !L.has[l.on]) l.on = B.chest;
+  }
   fitStride(L, gc);
   // how far the body may go down (crouch before a leap, dying) until a leg with very unequal links cannot fold any more
   L.lowMost = Infinity;
@@ -248,6 +316,20 @@ export function compileLimbs(an, bones, gc, tips) {
     if (h < l.dMin) L.lowMost = Math.min(L.lowMost, Math.max(0, l.P[1] - l.W[1] - Math.sqrt(l.dMin * l.dMin - h * h)));
   }
   return L;
+}
+/** [C162] A cape = tail, tail2, tail3 under the chest: per link [down, back, length, rest angle behind the plumb line], or null */
+function capeOf(bones) {
+  if (!bones.tail || bones.tail.parent !== 'chest' || !bones.tail2 || !bones.tail3 || !bones.spine) return null;
+  const at = [bones.tail.at, bones.tail2.at, bones.tail3.at];
+  const links = [];
+  for (let i = 0; i < CAPE_LINKS; i++) {
+    let dy, dz;
+    if (i < CAPE_LINKS - 1) { dy = at[i][1] - at[i + 1][1]; dz = at[i + 1][2] - at[i][2]; }
+    else { dy = Math.max(0.05, at[i][1] - CAPE.hem); dz = (links[i - 1].dz / links[i - 1].dy) * dy; }   // goes on straight to the hem
+    links.push({ dy, dz, len: Math.hypot(dy, dz), rest: Math.atan2(dz, dy) });
+  }
+  return { links, at: at.map((p) => [p[1], p[2]]), spine: [bones.spine.at[1], bones.spine.at[2]], chest: [bones.chest.at[1], bones.chest.at[2]],
+    body: [bones.body.at[1], bones.body.at[2]] };
 }
 const BONES_OF = (bones) => { const h = new Uint8Array(BONES); for (const k of Object.keys(bones)) if (B[k] !== undefined) h[B[k]] = 1; return h; };
 const gaitOf = (an, n) => def(an.gait, DEFAULT_GAIT[n] || 'walk4');
@@ -282,11 +364,12 @@ function fitStride(L, gc) {
     }
     return false;
   };
-  const sag = gc.sagShare * gc.dropMax * L.hipY;   // the sag may take this part of the deepest step
+  const fits = L.quad ? (drop, k) => needQuad(L, gc, drop, k) : need;
+  const sag = (L.quad ? SAG_LOOSE : gc.sagShare * gc.dropMax) * L.hipY;   // the sag may take this part of the deepest step ([C162] quad: as much as solve() leaves it)
   let k = 1;
-  while (k > 0.2 && need(most + sag, k)) k *= 0.95;
+  while (k > 0.2 && fits(most + sag, k)) k *= 0.95;
   let drop = 0;
-  while (drop < most && need(drop, k)) drop += most / 24;
+  while (drop < most && fits(drop, k)) drop += most / 24;
   L.crouch = Math.min(drop, most);
   L.strideScale = k;
   // per leg: how far from its rest place (any direction) it may stand, the body walking low
@@ -309,7 +392,31 @@ function fitStride(L, gc) {
   }
 }
 
+/**
+ * [C162] fitStride of a bending back: is a leg too short somewhere in its stance, the body `drop` lower and the steps k x as long?
+ * The hips and shoulders are where the gait has them at that moment (a gallop's steps fit the legs only because the back bends)
+ */
+function needQuad(L, gc, drop, k) {
+  const px = new Float64Array(BONES), py = new Float64Array(BONES), pz = new Float64Array(BONES), pr = new Float64Array(BONES);
+  const m = new Float64Array(9);
+  for (let g = 0; g < (L.gaitAt ? 3 : 1); g++) {
+    const g1 = g > 0 ? 1 : 0, g2 = g > 1 ? 1 : 0, duty = L.duty[g];
+    for (const l of L.legs) for (let i = 0; i <= FIT_STANCE; i++) {   // from its landing to its lift
+      const s = (duty * i) / FIT_STANCE, c = l.off[g] + s;
+      px.fill(0); py.fill(0); pz.fill(0); pr.fill(0);
+      quadBody(L, c, 1, 1, g1, g2, L.has, B, px, py, pz, pr);
+      carryHips(L, L.has, B, px, py, pz, pr);
+      eulerTo(m, px[B.body], pr[B.body], pz[B.body]);
+      const x = l.H[0] - L.body[0], y = l.H[1] - L.body[1], z = l.H[2] - L.body[2];
+      if (dropNeed(l, gc, L.body[0] + m[0] * x + m[1] * y + m[2] * z, L.body[1] + py[B.body] + m[3] * x + m[4] * y + m[5] * z - drop + FIT_ROOM * L.hipY,
+        L.body[2] + m[6] * x + m[7] * y + m[8] * z, l.F[0], l.F[1], l.F[2] + (s - 0.5 * duty) * L.stride[g] * k, 0) > 1e-5) return true;
+    }
+  }
+  return false;
+}
+
 // ---- one leg --------------------------------------------------------------------------------------------------------------
+const _pace = { gear: 0, pace: 0 };   // [C162] stepPace
 const _a = new Float64Array(3);
 /**
  * Paw pivot of leg l for the ground point (cx, cy, cz), the foot turned by fyaw and rolled by rho -> _a. A lifted heel
@@ -318,12 +425,19 @@ const _a = new Float64Array(3);
 function ankleOf(l, cx, cy, cz, fyaw, rho) {
   const c = Math.cos(rho), s = Math.sin(rho);
   let y = l.oy * c + l.ot * s, t = l.ot * c - l.oy * s;   // the paw vector (pivot -> ground point) rolled
-  if (rho < 0) {
+  if (rho < 0 && l.toe >= 0) {   // [C162] the heel rises about the joint of the toes, which stay where they are
+    y = l.T[1] * c + l.tt * s - (l.T[1] - l.oy);
+    t = l.tt * c - l.T[1] * s - (l.tt - l.ot);
+  } else if (rho < 0) {
     const e = l.sole;
     let i = 0;
     while (i + 1 < e.n && e.a[i + 1] <= -rho) i++;
     y = e.y[i] * c + e.t[i] * s - e.d;
     t = e.t[i] * c - e.y[i] * s - e.g[i];
+  } else if (rho > 0 && l.two) {   // [C162] the toes up: it stands on its heel
+    const e = l.sole;
+    y = e.hy * c + e.ht * s - (e.hy - l.oy);
+    t = e.ht * c - e.hy * s - (e.ht - l.ot);
   }
   const ox = l.ohx * t, oz = l.ohz * t;
   const cy1 = Math.cos(fyaw), sy1 = Math.sin(fyaw);
@@ -332,7 +446,7 @@ function ankleOf(l, cx, cy, cz, fyaw, rho) {
   _a[2] = cz - (-ox * sy1 + oz * cy1);
 }
 /** [C157] The paw pivot against the ground point, the foot straight ahead and rolled by rho (restSag, monsterPoseData.js) */
-function ankleFrom(l, rho) { ankleOf(l, 0, 0, 0, 0, rho); return [_a[0], _a[1], _a[2]]; }
+export function ankleFrom(l, rho) { ankleOf(l, 0, 0, 0, 0, rho); return [_a[0], _a[1], _a[2]]; }
 const dist2 = (x, y, z) => (_a[0] - x) * (_a[0] - x) + (_a[1] - y) * (_a[1] - y) + (_a[2] - z) * (_a[2] - z);
 
 /** May the heel of leg l lift to reach? Only a foot behind its hip (seen along its toes): it rolls off over them */
@@ -365,6 +479,7 @@ const _rf = new Float64Array(9);
  */
 export function solveLeg(l, gc, hx, hy, hz, cx, cy, cz, fyaw, rho, br, out) {
   ankleOf(l, cx, cy, cz, fyaw, rho);
+  l.rho = rho;   // [C162] how far the foot is rolled in the end (toeFrame)
   const max2 = l.reach * l.reach;
   if (dist2(hx, hy, hz) > max2 && heelMay(l, hx, hz, cx, cz, fyaw)) {   // out of reach: the heel lifts as far as needed
     const now = dist2(hx, hy, hz);
@@ -378,6 +493,7 @@ export function solveLeg(l, gc, hx, hy, hz, cx, cy, cz, fyaw, rho, br, out) {
         if (dist2(hx, hy, hz) > max2) hi = mid; else lo = mid;
       }
       rho += lo;
+      l.rho = rho;
     }
     ankleOf(l, cx, cy, cz, fyaw, rho);
   }
@@ -446,6 +562,29 @@ export function solveLeg(l, gc, hx, hy, hz, cx, cy, cz, fyaw, rho, br, out) {
   out[o + 9] = wx; out[o + 10] = wy; out[o + 11] = wz;
 }
 
+/**
+ * [C162] The toes of leg l on its solved paw frame (l.rho = its roll): on the ground they stay flat while the heel rises, up to
+ * TOE_BEND; air = 0 .. 1: in the air they follow the foot
+ */
+export function toeFrame(l, air, out) {
+  if (l.toe < 0) return;
+  const rho = l.rho, flat = rho >= 0 ? rho : Math.min(0, rho + TOE_BEND);
+  // in the air not under the ground with their tips (at this height of the joint over where it stands)
+  const high = out[l.pawBone * FRAME + 10] + out[l.pawBone * FRAME + 3] * l.T[0] + out[l.pawBone * FRAME + 4] * l.T[1] + out[l.pawBone * FRAME + 5] * l.T[2] - (l.T[1] - l.oy);
+  const droop = rho >= 0 ? rho : Math.max(rho * (1 - TOE_DROOP), -Math.asin(clamp(high / l.tipLen, 0, 1)));
+  const turn = lerp(flat, droop, air) - rho;
+  const c = Math.cos(turn), s = Math.sin(turn), ux = -l.ohz, uz = l.ohx, v = 1 - c;
+  _rf[0] = c + ux * ux * v; _rf[1] = -uz * s; _rf[2] = ux * uz * v;
+  _rf[3] = uz * s; _rf[4] = c; _rf[5] = -ux * s;
+  _rf[6] = ux * uz * v; _rf[7] = ux * s; _rf[8] = c + uz * uz * v;
+  const p = l.pawBone * FRAME, o = l.toe * FRAME, T = l.T;
+  for (let i = 0; i < 3; i++) {
+    const a = out[p + i * 3], b = out[p + i * 3 + 1], d = out[p + i * 3 + 2];
+    for (let j = 0; j < 3; j++) out[o + i * 3 + j] = a * _rf[j] + b * _rf[3 + j] + d * _rf[6 + j];
+    out[o + 9 + i] = out[p + 9 + i] + a * T[0] + b * T[1] + d * T[2];
+  }
+}
+
 // ---- the walking monsters --------------------------------------------------------------------------------------------------
 const _br = new Float64Array(9);
 const _pr = new Float64Array(9);
@@ -472,6 +611,8 @@ export class MonsterGait {
     this.frame = 0;
     this.dip = new Float32Array(capacity); this.dipV = new Float32Array(capacity);   // landing spring (unit)
     this.idle = new Int32Array(capacity).fill(-1);
+    this.gear = new Uint8Array(capacity);     // [C162] stepPace: the gait a quad goes for, where it is between them
+    this.pace = new Float32Array(capacity);
     this.run = new Uint8Array(capacity);      // the gait clock ran last frame
     this.air = new Uint8Array(capacity);    // was off the ground last frame (a leap): its landing gives the big dip
     this.look = new Float32Array(capacity * 4);   // yaw / pitch of head 1 and head 2
@@ -482,8 +623,14 @@ export class MonsterGait {
     this.out = new Float64Array(BONES * FRAME);   // solve()'s frames
     this.at = new Float64Array(5);                // foot()
     this.roll = new Float32Array(n);              // [C158] how far the drawn foot is rolled / folded (rad)
+    this.rho = new Float32Array(n); this.rho0 = new Float32Array(n);   // [C162] two legs: roll of the foot over its cycle, at its lift
+    this.capeA = new Float32Array(capacity * CAPE_LINKS); this.capeV = new Float32Array(capacity * CAPE_LINKS);   // [C162] its links (rad, against the plumb line)
+    this.late = new Float32Array(capacity);        // [C162] two legs: the feet's clock - c (cycles, -0.5 .. 0.5)
+    this.bodyAt = new Float32Array(capacity * 2);  // [C162] y, z of the last drawn body (unit)
     this.fwd = 0;                                 // [C158] solve(): a move carries the body this far ahead of its feet (unit)
     this.thrust = 0;                             // [C157] solve() of a led one: the bite's thrust the feet did not follow (unit)
+    this.ahead = 0;                               // [C162] step(): a hop carries root and feet this far ahead of the monster's place (m)
+    this.flew = new Uint8Array(capacity);         // [C162] ... its feet have let go of the ground (hopMode)
     this.drop = 0;                                // solve(): the sag of the last monster (debug)
     this.contact = new Float64Array(MAX_LEGS * 3);   // solve(): the feet's ground points in unit space (dev page)
   }
@@ -495,14 +642,25 @@ export class MonsterGait {
 
   /**
    * [C157] The monster in `slot` is led by a pose state (before step() of every frame): c = the gait clock (cycles), go =
-   * share of the body motion, dip = the landing spring (unit), look = [yaw, pitch] x 2 heads (rad). Never called (dev tests):
-   * step / lookAt work them out
+   * share of the body motion, dip = the landing spring (unit), look = [yaw, pitch] x 2 heads (rad), pace = the gait of a quad
+   * (stepPace). Never called (dev tests): step / lookAt work them out
    */
-  follow(slot, c, go, dip, look) {
+  follow(slot, c, go, dip, look, pace = 0) {
     this.led[slot] = 1;
+    this.pace[slot] = pace;
     this.c[slot] = c;
     this.go[slot] = go; this.land[slot] = dip;
     for (let i = 0; i < 4; i++) this.look[slot * 4 + i] = look[i];
+  }
+
+  /**
+   * [C162] FEET mode of a monster in a hop (monsterMoves.js), free = hopFree of its height: first the feet hold on to where they
+   * stood, once they have let go their ground points travel along under the body until it is down again
+   */
+  hopMode(slot, free) {
+    if (!(free > 0)) { this.flew[slot] = 0; return FEET.GROUND; }
+    if (free >= 1) this.flew[slot] = 1;
+    return this.flew[slot] ? FEET.BODY : FEET.LEAP;
   }
 
   /** Every foot at its rest place under the body at (x, z, yaw); w = metres per unit */
@@ -513,6 +671,7 @@ export class MonsterGait {
       this.x[k] = x + w * (f[0] * c + f[2] * s);
       this.z[k] = z + w * (-f[0] * s + f[2] * c);
       this.a[k] = yaw; this.v[k] = -1; this.y[k] = 0; this.armed[k] = 1; this.jx[k] = 0; this.jz[k] = 0;
+      this.rho[k] = 0; this.rho0[k] = 0;
     }
   }
 
@@ -533,14 +692,17 @@ export class MonsterGait {
     if (fresh) {
       if (!led) this.c[slot] = slot * 0.618;
       this.vx[slot] = 0; this.vz[slot] = 0; this.va[slot] = 0;
-      this.dip[slot] = 0; this.dipV[slot] = 0; this.load[slot] = 0; this.idle[slot] = -1; this.air[slot] = 0; this.run[slot] = 0;
+      this.dip[slot] = 0; this.dipV[slot] = 0; this.load[slot] = 0; this.idle[slot] = -1; this.air[slot] = 0; this.run[slot] = 0; this.late[slot] = 0;
+      this.bodyAt[slot * 2] = L.body[1]; this.bodyAt[slot * 2 + 1] = L.body[2];   // [C162]
+      for (let i = slot * CAPE_LINKS; i < (slot + 1) * CAPE_LINKS; i++) { this.capeA[i] = 0; this.capeV[i] = 0; }
       if (!led) {
-        this.go[slot] = 0; this.land[slot] = 0;
+        this.go[slot] = 0; this.land[slot] = 0; this.gear[slot] = 0; this.pace[slot] = 0;
         for (let i = 0; i < 4; i++) this.look[slot * 4 + i] = 0;
       }
     }
     const mx = x - this.px[slot], mz = z - this.pz[slot], ma = wrap(yaw - this.pa[slot]);
     this.px[slot] = x; this.pz[slot] = z; this.pa[slot] = yaw;
+    if (this.ahead !== 0) { x -= Math.sin(yaw) * this.ahead; z -= Math.cos(yaw) * this.ahead; }   // [C162]
     const teleport = fresh || Math.hypot(mx, mz) > jump;
     if (teleport) this.plant(L, slot, x, z, yaw, w);
     if (!(dt > 0)) return;
@@ -564,9 +726,14 @@ export class MonsterGait {
     }
     const speed = Math.hypot(this.vx[slot], this.vz[slot]);
     const turn = Math.abs(this.va[slot]) * L.ring * w;
-    const walk = clamp(speed / Math.max(1e-3, ref), 0, 1);
+    const walk = clamp(speed / Math.max(1e-3, ref), 0, L.biped ? BIPED_WALK_MOST : 1);
     const share = clamp((speed + turn) / Math.max(1e-3, ref), 0, 1);
-    mixGait(L, walk);
+    if (!led && (L.quad || (L.biped && L.biped.gears))) {   // [C162]
+      _pace.gear = this.gear[slot]; _pace.pace = this.pace[slot];
+      stepPace(_pace, L, walk, dt);
+      this.gear[slot] = _pace.gear; this.pace[slot] = _pace.pace;
+    }
+    mixGait(L, walk, this.pace[slot]);
     const stood = this.go[slot] < gc.startStill;
     if (!led) this.go[slot] += (share - this.go[slot]) * (1 - Math.exp(-dt * gc.velocitySmooth));
     const duty = mix3(L.duty, L.g1, L.g2);
@@ -575,19 +742,28 @@ export class MonsterGait {
     const ahead1 = Math.abs(this.vx[slot] * Math.sin(yaw) + this.vz[slot] * Math.cos(yaw)) / Math.max(1e-3, speed + turn);
     const side = Math.max(gc.strideShort * stride, (2 * L.room * gc.roomShare * w) / duty);
     if (side < stride) stride = lerp(side, stride, ahead1 * ahead1);
-    const rate = Math.min(gc.stepHzMax, (speed + turn) / Math.max(1e-3, stride));   // cycles per second
+    const rate = Math.min(gc.stepHzMax, Math.max((speed + turn) / Math.max(1e-3, stride), turnRate(L.biped, Math.abs(this.va[slot]))));   // cycles per second
     const moving = rate > gc.stepHzMin;
     const dc = moving ? rate * dt : 0;
     // setting off: one group of legs steps at once, else the others are out of reach before it has landed (all feet up)
     if (!led && moving && stood && !this.run[slot]) this.c[slot] = Math.floor(this.c[slot]) + mix3(L.legs[slot & 1].off, L.g1, L.g2) + duty;
+    if (L.biped && moving) {   // [C162] the simulation's clock knows nothing of where the feet stand
+      if (!this.run[slot]) {   // setting off: the foot whose time is nearer steps now
+        const a = halfTurn(mix3(L.legs[0].off, L.g1, L.g2) + duty - this.c[slot]), b = halfTurn(mix3(L.legs[1].off, L.g1, L.g2) + duty - this.c[slot]);
+        this.late[slot] = Math.abs(a) < Math.abs(b) ? a : b;
+      } else this.late[slot] -= clamp(this.late[slot], -CATCH_UP * dc, CATCH_UP * dc);
+    }
     this.run[slot] = moving ? 1 : 0;
     if (!led) this.c[slot] += dc;
-    const clock = this.c[slot];
+    let clock = this.c[slot] + (L.biped ? this.late[slot] : 0);
     const n = L.legs.length;
     const base = slot * MAX_LEGS;
     // a swing takes its share of the cycle, standing a fixed time (bigger monsters slower: gravity, sqrt of the leg length)
     const slow = Math.sqrt(Math.max(0.2, (L.legLen * w) / gc.refLegMeters));
-    const dv = clamp(Math.max(moving ? dc / (1 - duty) : 0, dt / (gc.stepSeconds * slow)), 0, dt / gc.swingMinSeconds);
+    // ([C162] two legs: the fixed time gives way to the cycle with the walk - a giant's leg swings slowly, its feet keep the beat)
+    // (a gallop's long swing would end early, the foot step twice in a cycle)
+    const own = (dt / (gc.stepSeconds * slow)) * (moving && L.biped ? 1 - share : moving && L.quad ? 1 - this.go[slot] : 1);
+    const dv = clamp(Math.max(moving ? dc / (1 - duty) : 0, own), 0, dt / gc.swingMinSeconds);
     const half = moving ? (0.5 * duty) / rate : 0;   // seconds from landing to the middle of the stance
     const cy = Math.cos(yaw), sy = Math.sin(yaw);
     let up = 0;   // feet in the air now
@@ -614,7 +790,7 @@ export class MonsterGait {
     let airborne = 0, worst = -1, worstErr = gc.restError * L.legLen;
     for (let i = 0; i < n; i++) {
       const l = L.legs[i], k = base + i;
-      const s = frac(clock - mix3(l.off, L.g1, L.g2));
+      let s = frac(clock - mix3(l.off, L.g1, L.g2));
       if (s < duty) this.armed[k] = 1;
       if (moving) { this.jx[k] = 0; this.jz[k] = 0; }
       const rx = l.F[0] + this.jx[k], rz = l.F[2] + this.jz[k];
@@ -623,17 +799,27 @@ export class MonsterGait {
         const err = Math.hypot(ex, ez) / w;
         const due = moving && up < most && this.armed[k] === 1 && s >= duty && s < duty + gc.lateLift * (1 - duty);
         const far = Math.max(l.room * gc.roomFar, (0.5 * duty * stride) / w * gc.farShare);
-        if (due || err > far) { this.lift(k); up++; }   // out of reach: steps at once, whatever the others do
+        if (due || err > far) {   // out of reach: steps at once, whatever the others do
+          this.lift(k); up++;
+          if (L.biped && !due && moving) {   // [C162] ... and the other foot half a cycle after it, not the same one again
+            this.late[slot] = halfTurn(this.late[slot] + duty - s);
+            clock = this.c[slot] + this.late[slot];
+            s = duty;
+          }
+        }
         else if (!moving && err > worstErr) { worst = i; worstErr = err; }
       }
       if (this.v[k] >= 0) {
         airborne++;
         let dl = Math.max(dv, (1 - this.v[k]) * hurry);
         // one at a time: it lands on its beat even if it lifted late, else the delay grows from leg to leg
-        if (L.solo && moving && s >= duty) dl = Math.max(dl, Math.min(dt / gc.swingMinSeconds, ((1 - this.v[k]) * dc) / Math.max(dc, 1 - s)));
+        // ([C162] quad: nor earlier, else it would be behind its leg's reach before the stance is over and step twice)
+        if (L.quad && moving && s > 0.5 * duty) dl = lerp(dl, Math.min(dt / gc.swingMinSeconds, ((1 - this.v[k]) * dc) / (1 - s + dc)), this.go[slot]);
+        else if (L.solo && moving && s >= duty) dl = Math.max(dl, Math.min(dt / gc.swingMinSeconds, ((1 - this.v[k]) * dc) / Math.max(dc, 1 - s)));
         const v = this.v[k] + dl > 1 - 1e-3 ? 1 : this.v[k] + dl;
         this.v[k] = v;
-        const ahead = Math.min(gc.aheadMax, ((1 - v) / dl) * dt + half);
+        let ahead = Math.min(gc.aheadMax, ((1 - v) / dl) * dt + half);
+        if (L.quad && half > 0 && v >= 1 && s < 0.5 * duty) ahead -= s / rate;   // [C162] its beat was between two frames: no jerk at the landing
         const pa = yaw + clamp(this.va[slot] * ahead, -gc.turnAhead, gc.turnAhead);
         let c = Math.cos(pa), sn = Math.sin(pa);
         let tx = x + this.vx[slot] * ahead + w * (rx * c + rz * sn);
@@ -659,6 +845,8 @@ export class MonsterGait {
           this.load[slot] += kick / LOAD_SECONDS;
         }
       }
+      if (L.quad) this.footRoll(l, k, s, duty, moving ? rate : 0, share, dt);   // [C162]
+      if (L.biped) this.footRoll(L, k, s, duty, moving ? rate : 0, share, dt);
     }
     if (moving || airborne > 0) { this.idle[slot] = Math.floor(time / gc.idleStepSeconds + slot * 0.37); return; }
     // standing: the foot farthest from its place steps back; else now and then a small shuffle
@@ -673,8 +861,29 @@ export class MonsterGait {
     this.idle[slot] = turnNo;
   }
 
+  /**
+   * [C162] Roll of a two-legged monster's foot k over its cycle: lands on the heel, rolls down, the heel rises in the last part
+   * of the stance, the foot folds back and comes forwards level, the toes up. s = its place in the cycle, rate = cycles per s;
+   * of = whose .foot: the compiled legs, or one leg of a four-legged one
+   */
+  footRoll(of, k, s, duty, rate, share, dt) {
+    const f = of.foot, v = this.v[k], size = lerp(0.4, 1, share), up = f.up * RAD * size;
+    if (v >= 0) {
+      const fold = -f.fold * RAD * size;
+      this.rho[k] = v < FOLD_AT ? lerp(this.rho0[k], fold, smooth(v / FOLD_AT))
+        : v < LEVEL_AT ? lerp(fold, 0, smooth((v - FOLD_AT) / (LEVEL_AT - FOLD_AT))) : up * smooth((v - LEVEL_AT) / (1 - LEVEL_AT));
+      return;
+    }
+    const stands = rate > 0 && this.armed[k] === 1 ? clamp((s / duty - f.from) / (1 - f.from), 0, 1) : 0;
+    const want = -f.off * RAD * size * smooth(stands);
+    const down = Math.max(ROLL_SECONDS, rate > 0 ? ROLL_DOWN / rate : 0);   // s from heel to sole, and back when it stops
+    const most = (dt * Math.max(this.rho[k] > 0 ? f.up * RAD : f.off * RAD, 0.1)) / down * (stands > 0 ? 4 : 1);
+    this.rho[k] += clamp(want - this.rho[k], -most, most);
+  }
+
   lift(k) {
     this.v[k] = 0; this.armed[k] = 0;
+    this.rho0[k] = this.rho[k];   // [C162]
     this.lx[k] = this.x[k]; this.lz[k] = this.z[k]; this.la[k] = this.a[k];
   }
 
@@ -709,15 +918,18 @@ export class MonsterGait {
    */
   bodyPose(L, slot, walk, lean, live, time, px, py, pz, pr) {
     const gc = this.cfg;
-    mixGait(L, walk);
+    mixGait(L, walk, this.pace[slot]);
     const g2 = L.g2;
-    const fade = smooth(clamp(this.go[slot] / gc.fadeWalk, 0, 1));
+    const fade = fadeOf(L, this.go[slot]);
     walkPose(L, this.c[slot], fade, walk, lean, g2, px, py, pz, pr);
     // breathing: chest up and down, slower for the big ones; the planted feet let the knees work
     if (live > 0) {
       const br = Math.sin(time * TAU * gc.breathHz + slot * 1.7);
       py[B.body] += L.breath * br * live * (1 - 0.6 * fade);
-      px[B.body] += gc.breathDeg * RAD * (L.breath / (gc.breathShare * L.hipY)) * br * live * (1 - fade);   // [C158] a family's own breath tips it less / more too
+      if (L.biped || L.torso) {   // [C162] the ribs open, the shoulders rise
+        px[B.chest] += gc.breathDeg * RAD * br * live; px[B.neck] -= gc.breathDeg * RAD * br * live;
+        pz[B.clavL] -= SHOULDER_BREATH * br * live; pz[B.clavR] += SHOULDER_BREATH * br * live;
+      } else px[B.body] += gc.breathDeg * RAD * (L.breath / (gc.breathShare * L.hipY)) * br * live * (1 - fade);   // [C158] a family's own breath tips it less / more too
     }
     // heads: look (this.look, followed in lookAt) split over neck and head
     const l0 = slot * 4;
@@ -730,6 +942,7 @@ export class MonsterGait {
       pr[head] += yaw * (1 - ns); px[head] += pitch * (1 - ns);
       if (ns > 0 && live > 0) px[neck] += gc.neckIdleDeg * RAD * Math.sin(time * TAU * gc.breathHz * (0.6 + 0.13 * h) + slot + 2.1 * h) * live;
     }
+    if (L.cape) return;   // [C162] hang()
     // tail: every link follows the one before later; it trails behind a turn, idles slowly
     const trail = clamp(-this.va[slot] * gc.tailTurn, -gc.tailTurnMax, gc.tailTurnMax);
     let i = 0;
@@ -743,6 +956,60 @@ export class MonsterGait {
       }
       i++;
     }
+  }
+
+  /**
+   * [C162] The cape of a two-legged monster (L.cape; after the whole pose, before solve): every link is a damped pendulum against
+   * the plumb line, whatever the trunk does; walking blows it back, it stays behind the back and the legs and off the ground.
+   * (x, z, yaw) = the drawn root, w = m per unit, walk = walk share, low = how far a dying one is down (it ends along the back)
+   */
+  hang(L, slot, dt, time, x, z, yaw, w, walk, low, px, pz, pr) {
+    const C = L.cape, A = this.capeA, V = this.capeV, o0 = slot * CAPE_LINKS;
+    const s = Math.sin(yaw), c = Math.cos(yaw), by = this.bodyAt[slot * 2], bz = this.bodyAt[slot * 2 + 1];
+    // where it hangs: the spine's chain seen from the side
+    let y = by, zz = bz, a = px[B.body], p = C.body;
+    for (let i = 0; i < CAPE_LINKS; i++) {
+      const q = i === 0 ? C.spine : i === 1 ? C.chest : C.at[0], dy = q[0] - p[0], dz = q[1] - p[1];
+      const ca = Math.cos(a), sa = Math.sin(a);
+      y += dy * ca - dz * sa; zz += dy * sa + dz * ca;
+      p = q;
+      if (i === 0) a += px[B.spine]; else if (i === 1) a += px[B.chest];
+    }
+    let rear = -Infinity;   // the rear end of the rearmost foot
+    for (let i = 0; i < L.legs.length; i++) {
+      const l = L.legs[i], k = slot * MAX_LEGS + i;
+      rear = Math.max(rear, ((this.x[k] - x) * s + (this.z[k] - z) * c) / w + l.ot - l.sole.ht);
+    }
+    const om = TAU * CAPE.hz;
+    const shelf = CAPE.calf * smooth(clamp((low - CAPE.kneel[0]) / (CAPE.kneel[1] - CAPE.kneel[0]), 0, 1));   // kneeling: it lies on the calves
+    for (let i = 0; i < CAPE_LINKS; i++) {
+      const q = C.links[i], k = o0 + i;
+      const flow = CAPE.flow * Math.sin(time * TAU * CAPE.flowHz - i * CAPE.flowLag + slot * 2.1) * (0.4 + 0.6 * Math.min(1, walk));
+      const want = -(CAPE.back + CAPE.wind * walk * (i + 1) / CAPE_LINKS + flow) * RAD;
+      let left = Math.min(dt, 0.25);
+      while (left > 1e-6) {
+        const h = Math.min(left, 1 / 60);
+        V[k] += (-om * om * (A[k] - want) - 2 * CAPE.damp * om * V[k]) * h; A[k] += V[k] * h;
+        left -= h;
+      }
+      // behind the pelvis, half way to the rear foot, behind that foot
+      const keep = i < CAPE_LINKS - 1 ? bz + C.at[i + 1][1] - C.body[1] : -Infinity;
+      const lim = i === 0 ? keep : i === 1 ? Math.max(keep, 0.5 * (bz + rear) + CAPE.clear) : rear + CAPE.clear;
+      let back = Math.asin(clamp((lim - zz) / q.len, -1, 1));
+      if (i < CAPE_LINKS - 1 && y > by) back = Math.min(back, Math.max(0, Math.atan2(lim - zz, y - by)));   // bent over: straight to the pelvis, no farther
+      let most = q.rest - back;
+      if (i === 0) most = Math.min(most, a + CAPE.onBack);
+      else if (shelf > 0 && zz < rear) most = Math.min(most, q.rest - Math.acos(clamp((y - shelf) / q.len, 0, 1)));
+      if (i === CAPE_LINKS - 1) most = Math.min(most, q.rest - Math.acos(clamp((y - CAPE.over) / q.len, -1, 1)));
+      if (A[k] > most) { A[k] = Math.max(most, A[k] - CAPE.push * dt); if (V[k] > 0) V[k] = 0; }
+      const ca = Math.cos(A[k]), sa = Math.sin(A[k]);
+      y += -q.dy * ca - q.dz * sa; zz += -q.dy * sa + q.dz * ca;
+    }
+    const h = 1 - smooth(clamp((low - CAPE.lie) / (1 - CAPE.lie), 0, 1));
+    px[B.tail] += h * (A[o0] - a); px[B.tail2] += h * (A[o0 + 1] - A[o0]); px[B.tail3] += h * (A[o0 + 2] - A[o0 + 1]);
+    pz[B.tail] -= h * (pz[B.body] + pz[B.spine] + pz[B.chest]);
+    const trail = clamp(-this.va[slot] * CAPE.turn, -CAPE.turnMax, CAPE.turnMax);
+    pr[B.tail] += h * 0.5 * (trail - pr[B.spine] - pr[B.chest]); pr[B.tail2] += h * 0.5 * trail; pr[B.tail3] += h * 0.5 * trail;
   }
 
   /**
@@ -767,7 +1034,8 @@ export class MonsterGait {
     const n = L.legs.length;
     const base = slot * MAX_LEGS;
     const c = Math.cos(yaw), s = Math.sin(yaw);
-    const fade = smooth(clamp(this.go[slot] / gc.fadeWalk, 0, 1));
+    const fade = fadeOf(L, this.go[slot]);
+    if (L.quad) carryHips(L, L.has, B, px, py, pz, pr);   // [C162]
     let shx = 0, shz = 0;
     for (let i = 0; i < n; i++) {
       const l = L.legs[i], k = base + i;
@@ -776,7 +1044,7 @@ export class MonsterGait {
       const up = v >= 0 ? Math.sin(Math.PI * v) : 0;
       shx -= l.side * up; shz -= 0.5 * l.aft * up;
       let fx = dx * c - dz * s, fz = dx * s + dz * c, fy = l.F[1] + this.y[k] - lift / h;
-      let a = wrap(this.a[k] - yaw), rho = l.fold * up;
+      let a = wrap(this.a[k] - yaw), rho = L.biped || L.quad ? this.rho[k] : l.fold * up;
       if (free > 0) {
         const out = l.F[0] + l.side * splay * (l.L1 + l.L2);
         // drawn up: mammals fore legs forward / hind legs back, sprawlers and spiders pull the feet in under the body
@@ -793,6 +1061,7 @@ export class MonsterGait {
     }
     const pairs = n / 2;
     const ground = 1 - free;
+    if (L.biped) shx *= STAND_SHIFT;   // [C162]
     let bx = L.body[0] + (L.shift * shx * ground) / pairs;
     let bz = L.body[2] + (L.shift * shz * ground) / pairs;
     if (L.solo) {   // walking: by the clock instead of by the lifted feet
@@ -811,7 +1080,7 @@ export class MonsterGait {
       for (let i = 0; i < n; i++) {
         const l = L.legs[i], v = this.v[base + i];
         const g = v < 0 ? 1 : smooth(Math.abs(2 * v - 1));
-        const rx = l.P[0] - L.body[0], ry = l.P[1] - L.body[1], rz = l.P[2] - L.body[2];
+        const rx = l.H[0] - L.body[0], ry = l.H[1] - L.body[1], rz = l.H[2] - L.body[2];
         const need = dropNeed(l, gc, bx + _br[0] * rx + _br[1] * ry + _br[2] * rz, by + _br[3] * rx + _br[4] * ry + _br[5] * rz,
           bz + _br[6] * rx + _br[7] * ry + _br[8] * rz, _cx[i], _cy[i], _cz[i], _fy[i]) * g * ground;
         if (need > drop) drop = need;
@@ -832,15 +1101,21 @@ export class MonsterGait {
     const bo = B.body * FRAME;
     for (let i = 0; i < 9; i++) out[bo + i] = _br[i];
     out[bo + 9] = bx; out[bo + 10] = by; out[bo + 11] = bz;
+    this.bodyAt[slot * 2] = by; this.bodyAt[slot * 2 + 1] = bz;   // [C162]
     for (let i = 0; i < n; i++) {
       const l = L.legs[i];
-      const rx = l.P[0] - L.body[0], ry = l.P[1] - L.body[1], rz = l.P[2] - L.body[2];
+      const rx = l.H[0] - L.body[0], ry = l.H[1] - L.body[1], rz = l.H[2] - L.body[2];
       const hx = bx + _br[0] * rx + _br[1] * ry + _br[2] * rz, hy = by + _br[3] * rx + _br[4] * ry + _br[5] * rz,
         hz = bz + _br[6] * rx + _br[7] * ry + _br[8] * rz;
       solveLeg(l, gc, hx, hy, hz, _cx[i], _cy[i], _cz[i], _fy[i], _rho[i], _br, out);
       posePart(l.leg, l.shin, l.pawBone, px, pz, pr, out);
       posePart(l.shin, l.pawBone, -1, px, pz, pr, out);
       if (l.paw) posePart(l.pawBone, -1, -1, px, pz, pr, out);
+      if (l.toe >= 0) {   // [C162]
+        const v = this.v[base + i];
+        toeFrame(l, Math.max(free, v < 0 ? 0 : smooth(clamp(v / FOLD_AT, 0, 1))), out);
+        posePart(l.toe, -1, -1, px, pz, pr, out);
+      }
     }
     return out;
   }
@@ -854,7 +1129,7 @@ export class MonsterGait {
     for (let i = 0; i < L.legs.length; i++) {
       const l = L.legs[i], k = base + i;
       if (this.v[k] >= 0) continue;
-      const rx = l.P[0] - L.body[0], ry = l.P[1] - L.body[1], rz = l.P[2] - L.body[2];
+      const rx = l.H[0] - L.body[0], ry = l.H[1] - L.body[1], rz = l.H[2] - L.body[2];
       const hx = bx + _br[0] * rx + _br[1] * ry + _br[2] * rz, hy = by + _br[3] * rx + _br[4] * ry + _br[5] * rz,
         hz = bz + _br[6] * rx + _br[7] * ry + _br[8] * rz;
       if (dropNeed(l, gc, hx, hy, hz, _cx[i], _cy[i], _cz[i], _fy[i]) < EPS) continue;
@@ -865,6 +1140,7 @@ export class MonsterGait {
       const dx = ax * (may / far - 1), dz = az * (may / far - 1);
       _cx[i] += dx; _cz[i] += dz;
       this.contact[i * 3] = _cx[i]; this.contact[i * 3 + 2] = _cz[i];
+      if (L.quad && this.run[slot] && ground >= 1) { this.lift(k); continue; }   // [C162] changing from trot to gallop: it steps, no sliding along
       if (ground >= 1) { this.x[k] += w * (dx * c + dz * s); this.z[k] += w * (-dx * s + dz * c); }
     }
   }
@@ -890,6 +1166,7 @@ export function walkPose(L, c, fade, walk, lean, g2, px, py, pz, pr) {
     if (!L.has[b]) break;
     pr[b] += L.tailYaw * fade * Math.sin(w1 - 1 - i * 0.9);
     px[b] += L.tailLift * g2 * fade;
+    if (L.quad) px[b] -= L.tailWave * g2 * fade * Math.cos(TAU * (c - (i + 1) * TAIL_LINK_LATER));   // [C162] the rump's beat runs down it
     i++;
   }
 }

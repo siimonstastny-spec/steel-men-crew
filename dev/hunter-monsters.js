@@ -16,6 +16,10 @@
 //   [C158] own moves (loops): bite, bite + holding a downed mech, ranged attack, special move (second head, tail strike, pull,
 //   burrow, dive, roll - enabled in the data or not), tail (Skimmer only); a type without the move stands, the info line says
 //   which moves are drawn with the family's own animation. The pull catches an invisible mech.
+//   [C163] hive_drone = the hive's swarm flyer: it never stands or walks. This page leads the flyers of the simulation's pool
+//   (sim.monsters.fx.flyers) and the game's own drawing shows them (src/view/HunterFlyers.js), enlarged to DEV.drone.height:
+//   flight round (climbing and sinking), hovering, the strike (at an invisible mech), shot down, the whole pool at once. Buttons
+//   of walking animals are hidden for it and its own for the others.
 // The simulation is a real ArenaSim in Monster Hunter mode (isle, no wave ever starts) that is never stepped: this page
 // sets the monster's state and timer itself. Console: window.steelMenCrew.hunterMonsters = { sim, view, effects, ... }.
 import * as THREE from 'three';
@@ -35,7 +39,7 @@ import { MonstersView } from '../src/view/MonstersView.js';
 import { MONSTER_SHAPES, MONSTER_BONES } from '../src/view/assets/monsterShapes.js';   // [C132 QA D1] which file a family loads
 import { MAX_LEGS } from '../src/view/monsterGait.js';   // [C153]
 import { curlPoint, PIECE } from '../src/view/monsterCurl.js';   // [C156]
-import { SIG } from '../src/sim/monsterSig.js';
+import { SIG, RFX, RSIG } from '../src/sim/monsterSig.js';
 import { deepRadiusAt, shoreRadiusAt } from '../src/sim/barriers.js';   // [C159] the isle's coast
 import { CURL_T } from './monster-gait-test.js';          // the trial anim.curl
 import { movesOf } from './monster-moves-lib.js';         // [C158] the phases of every move with the data's times
@@ -45,6 +49,9 @@ const DEV = Object.freeze({
   seed: 'hunter-monsters-dev',
   newTypes: ['scythe', 'leaper', 'lurer', 'burrower', 'abyssal'],   // C122 / C132: first tabs
   drone: { height: 6, radius: 6.94 },   // the hive's flyer, enlarged to look at (radius = height x the model's footprint)
+  // [C163] how this page leads it: m over the ground, the circle (radius, m up and down, waves per turn), attack run from this
+  // far, seconds between two runs, before it is shot down and before the next one comes; the pool: rings this far apart
+  air: { up: 11, radius: 14, wave: 3, waves: 2, runMeters: 34, pauseSeconds: 1.2, downAfter: 2, backAfter: 5.5, ringStep: 5, rings: 3, camShare: 2.2 },
   mechsAt: -400,                 // z: the mechs stand out of the way
   never: 1e6,                   // s: no wave starts by itself
   landAt: { x: 0, z: 40 },        // on the sand (the isle's buildings stand ~94 m out on the axes)
@@ -113,6 +120,7 @@ const rng = new Rng(DEV.seed);
 const st = { type: 0, tier: 0, anim: 'idle', wet: false, fire: false, weak: false, lod: -1,
   speedShare: DEV.walkShare.start, turnDeg: DEV.turnDeg.start, slow: false, bones: false, cam: 'free', camYaw: 0,   // [C153]
   move: null, moveOf: '', step: -1, went: false,   // [C158] the move being played, its step, whether it walked away
+  next: false, walkOnly: [], airOnly: [],   // [C163] a flyer takes off now; buttons shown only for the walking animals / only for the flyer
   trial: new Set(),  // [C156] families rolling with the trial pose
   slot: -1, t: 0, s: 0, dir: 1, leapFrom: null, acc: 0, last: 0, infoAt: 0, fps: 0, frames: 0, fpsAt: 0, disposed: false };
 const groups = { type: {}, anim: {}, tier: {}, lod: {}, gfx: {}, place: {}, cam: {} };
@@ -135,7 +143,7 @@ function button(parent, label, onClick, group = null, key = null, cls = '') {
 function sep(parent) { const s = document.createElement('span'); s.className = 'sep'; parent.appendChild(s); }
 function label(parent, text) { const s = document.createElement('span'); s.className = 'lbl'; s.textContent = text; parent.appendChild(s); }
 /** [C153] Slider with its value behind the label */
-function slider(parent, text, range, unit, onInput) {
+function slider(parent, text, range, unit, onInput) {   // returns its two elements
   const s = document.createElement('span');
   s.className = 'lbl';
   const input = document.createElement('input');
@@ -145,6 +153,7 @@ function slider(parent, text, range, unit, onInput) {
   input.addEventListener('input', () => { onInput(Number(input.value)); show(); });
   show();
   parent.append(s, input);
+  return [s, input];
 }
 function mark(group, key) { for (const [k, b] of Object.entries(groups[group])) b.classList.toggle('on', k === String(key)); }
 
@@ -154,6 +163,8 @@ function buildViews() {
   view = new MonstersView(scene, sim, { effects, rng });
   view.forceLod = st.lod;
   if (st.weak) view.showWeakSpots(true);
+  const w = swarm();   // [C163]
+  if (w) { w.height = DEV.drone.height; w.forceLod = st.lod; if (isDrone()) w.load(); }
   // [C132 QA D1] the monster is drawn only once its GLB (and textures) arrived, not as the placeholder boxes before:
   // MonstersView's own handler on the same lease promise runs first, so typeModel is set when this one runs
   const v = view;
@@ -166,6 +177,7 @@ function buildViews() {
 
 /** [C132 QA D1] The current type's model is there (or the type has none / it failed: then the procedural shape) */
 function modelReady() {
+  if (isDrone()) return swarm()?.ready ?? false;   // [C163]
   const file = MONSTER_SHAPES[typeOf().view?.family]?.model?.file;
   return !file || st.loaded.has(file);
 }
@@ -272,6 +284,7 @@ function setCam(mode) {
 function followCamera(alpha) {
   const m = monster();
   if (!m) return;
+  if (isDrone()) { followDrone(alpha); return; }   // [C163]
   const H = typeOf().height * (def().tiers[st.tier]?.size ?? 1);
   if (st.anim === 'circle') st.camYaw = m.yaw;   // goes round with it; turning on the spot is watched from a fixed place
   const a = st.camYaw + (st.cam === 'side' ? Math.PI / 2 : 0);
@@ -280,6 +293,109 @@ function followCamera(alpha) {
   camera.position.set(x - Math.sin(a) * d, h, z - Math.cos(a) * d);
   controls.target.set(x, h, z);
   camera.lookAt(controls.target);
+}
+
+// ---- [C163] the hive's flyer -------------------------------------------------------------------------------------------
+const DRONE = 'hive_drone';
+const isDrone = () => typeOf().id === DRONE;
+const swarm = () => view?.rangedView?.swarm ?? null;
+const flyers = () => sim.monsters.fx.flyers;
+const flyerSpeed = () => def().types[swarm()?.type ?? 0].rsig?.flyerSpeed ?? DEV.air.radius;
+
+function followDrone(alpha) {
+  const f = flyers()[0], H = DEV.drone.height, d = H * DEV.viewDistShare;
+  if (f.active) {   // a fallen one is watched from where the camera was
+    const yaw = Math.atan2(-f.vx, -f.vz), a = yaw + (st.cam === 'side' ? Math.PI / 2 : 0);
+    const x = f.px + (f.x - f.px) * alpha, y = f.py + (f.y - f.py) * alpha, z = f.pz + (f.z - f.pz) * alpha;
+    camera.position.set(x - Math.sin(a) * d, y, z - Math.cos(a) * d);
+    controls.target.set(x, y, z);
+  }
+  camera.lookAt(controls.target);
+}
+
+/** All flyers out of the pool (and out of the drawing) */
+function clearFlyers() {
+  for (const f of flyers()) f.active = false;
+  sim.monsters.fx.flyerCount = 0;
+  swarm()?.reset();
+}
+
+/** Puts flyer k of the pool into the air at x, y, z flying along vx, vy, vz */
+function launch(k, x, y, z, vx, vy, vz) {
+  const f = flyers()[k], fx = sim.monsters.fx;
+  if (!f.active) fx.flyerCount++;
+  f.active = true; f.id = fx.nextId++;
+  f.x = f.px = x; f.y = f.py = y; f.z = f.pz = z;
+  f.vx = vx; f.vy = vy; f.vz = vz;
+  f.hp = f.maxHp = 1; f.life = DEV.never; f.target = -1;
+  f.slot = st.slot; f.mid = monster().id; f.type = swarm()?.type ?? 0;   // its tier colour = the chosen tier
+}
+
+/** Its end as the simulation tells it: b = RFX.FLYER_DOWN (shot) / FLYER_HIT (it stung) */
+function endFlyer(k, b) {
+  const f = flyers()[k];
+  if (!f.active) return;
+  f.active = false;
+  sim.monsters.fx.flyerCount--;
+  const e = sim.events.push(EV.MONSTER_FX, f.slot, b, 0, f.x, f.y, f.z);
+  if (e) { e.d = k; e.u = f.mid; e.v = -1; }
+}
+
+/** Flyer k on its circle at angle a (radius r, direction s = 1 / -1) with the speed that belongs to it */
+function onCircle(f, a, r, s, up) {
+  const h = homeOf(), A = DEV.air, v = flyerSpeed();
+  f.x = h.x + Math.cos(a) * r; f.z = h.z + Math.sin(a) * r;
+  f.y = up + Math.sin(a * A.waves) * A.wave;
+  f.vx = -Math.sin(a) * v * s; f.vz = Math.cos(a) * v * s;
+  f.vy = (Math.cos(a * A.waves) * A.wave * A.waves * v * s) / r;
+}
+
+/** One fixed step of the chosen flight (st.t = since it began, st.s = the way along the circle) */
+function droneTick(dt) {
+  const fs = flyers(), A = DEV.air, h = homeOf(), v = flyerSpeed(), name = st.anim;
+  st.t += dt;
+  for (const f of fs) { f.px = f.x; f.py = f.y; f.pz = f.z; }
+  if (!fs[0].active && st.t >= A.backAfter) st.next = true;
+  const next = st.next;   // the next one comes now
+  if (next) { st.next = false; st.t = 0; }
+  if (name === 'air hover') {
+    if (next) launch(0, h.x, A.up, h.z, -Math.sin(DEV.yaw) * 0.01, 0, -Math.cos(DEV.yaw) * 0.01);
+    return;
+  }
+  if (name === 'air attack') {   // a run at the invisible mech in the middle
+    const o = sim.mechs[0], y = o.def.aimY + o.alt;
+    if (next) {
+      caught(h.x, h.z);
+      const d = Math.hypot(A.runMeters, A.up), sx = Math.sin(DEV.yaw), sz = Math.cos(DEV.yaw);
+      launch(0, h.x + sx * A.runMeters, y + A.up, h.z + sz * A.runMeters, (-sx * A.runMeters * v) / d, (-A.up * v) / d, (-sz * A.runMeters * v) / d);
+      fs[0].target = 0;
+    }
+    if (!fs[0].active) return;
+    const f = fs[0];
+    f.x += f.vx * dt; f.y += f.vy * dt; f.z += f.vz * dt;
+    const c = swarm().cfg;   // it reaches the mech's armour this far from its middle; the next run soon after it has gone
+    if (Math.hypot(f.x - o.x, f.y - y, f.z - o.z) <= c.strikeReach) { endFlyer(0, RFX.FLYER_HIT); st.t = A.backAfter - A.pauseSeconds - c.fall.lieSeconds; }
+    return;
+  }
+  const all = name === 'air swarm';
+  st.s += v * dt;
+  for (let k = 0; k < (all ? fs.length : 1); k++) {
+    const ring = k % A.rings, r = A.radius + ring * A.ringStep, s = ring === 1 ? -1 : 1;
+    const a = s * (st.s / r) + (k / fs.length) * Math.PI * 2;
+    const f = fs[k];
+    if (next) launch(k, 0, 0, 0, 0, 0, 0);
+    if (!f.active) continue;
+    onCircle(f, a, r, s, A.up);
+    if (next) { f.px = f.x; f.py = f.y; f.pz = f.z; }
+  }
+  if (name === 'air down' && fs[0].active && st.t >= A.downAfter) { endFlyer(0, RFX.FLYER_DOWN); st.t = 0; }
+}
+
+/** Buttons of walking animals for them, the flights for the flyer */
+function showButtons() {
+  const d = isDrone();
+  for (const b of st.walkOnly) b.style.display = d ? 'none' : '';
+  for (const b of st.airOnly) b.style.display = d ? '' : 'none';
 }
 
 /** Graphics tier: a dev shortcut into the live render settings; rebuilds the views (texture size / normal map, counts) */
@@ -316,11 +432,22 @@ function respawn() {
   st.slot = spawnMonster(sim, st.type, st.tier, h.x, h.z, DEV.yaw, -1);
   st.t = 0; st.s = 0; st.dir = 1;
   dispatchEvents();
+  clearFlyers();   // [C163] the flyer's stand-in monster only lends its id and tier: it is never drawn
+  if (isDrone()) { const n = monster(); n.active = false; n.alive = false; sim.monsters.active--; sim.defense.alive = 0; }
 }
 
 function frameCamera() {
   const t = typeOf();
   const h = homeOf();
+  if (isDrone()) {   // [C163] the whole circle
+    const A = DEV.air, d = A.radius * A.camShare;
+    camera.position.set(h.x + d * 0.5, A.up * 1.5, h.z + d);
+    controls.target.set(h.x, A.up * 0.7, h.z);
+    controls.minDistance = DEV.drone.height * 0.3;
+    controls.maxDistance = d * 5;
+    controls.update();
+    return;
+  }
   const H = t.height * (def().tiers[st.tier]?.size ?? 1);
   camera.position.set(h.x + H * DEV.camDistShare * 0.5, H * DEV.camHeightShare, h.z + H * DEV.camDistShare);
   controls.target.set(h.x, H * DEV.camTargetShare, h.z);
@@ -333,19 +460,22 @@ function setType(i) {
   st.type = i;
   st.tier = Math.min(st.tier, def().tiers.length - 1);
   mark('type', i);
+  showButtons();   // [C163]
+  if (isDrone()) swarm()?.load();
   respawn();
   frameCamera();
-  setAnim(st.anim);
+  setAnim(isDrone() === st.anim.startsWith('air ') ? st.anim : isDrone() ? 'air circle' : 'idle');
 }
 function setTier(k) { st.tier = k; mark('tier', k); respawn(); setAnim(st.anim); }
 function setPlace(wet) { st.wet = wet; mark('place', wet ? 'water' : 'land'); respawn(); frameCamera(); setAnim(st.anim); }
-function setLod(l) { st.lod = l; mark('lod', l); if (view) view.forceLod = l; }
+function setLod(l) { st.lod = l; mark('lod', l); if (view) view.forceLod = l; if (swarm()) swarm().forceLod = l; }
 
 function setAnim(name) {
   st.anim = name;
   mark('anim', name);
   const m = monster();
   if (!m) return;
+  if (isDrone()) { moveEnd(m); clearFlyers(); st.next = true; st.t = 0; st.s = 0; return; }   // [C163]
   if (!m.alive || name === 'still') respawn();   // 'still': a new monster starts from its rest pose, no step half done
   const n = monster();
   if (n.sig > 0) rollPhase(n, SIG.NONE, 0);   // [C156]
@@ -394,6 +524,7 @@ function moveStep(m, mv, i) {
   st.step = i; st.t = 0;
   m.state = p.state; m.atk = p.atk;
   m.timer = p.sig > 0 ? 0 : p.sec;
+  if (mv.name === 'ranged' && p.state === MONSTER_STATE.ATTACK) roarFx(m);   // [C167]
   const was = m.sig, sig = p.sig ?? 0;
   if (sig === was) return;
   m.sig = sig; m.sigT = sig > 0 ? p.sec : 0;
@@ -402,6 +533,14 @@ function moveStep(m, mv, i) {
   if (pull && sig === SIG.PULL_AIM) { m.sigTarget = 0; caught(x, z); }
   const e = sim.events.push(EV.MONSTER_SIG, m.slot, sig, p.sec, x, 0, z);
   if (e) { e.d = -1; e.u = m.id; e.v = sig > 0 ? typeOf().sig.kind : 0; }
+}
+/** [C167] The event of a roar as monsterRanged.js roar() sends it (types with the ranged signature 'roar'; no hit here) */
+function roarFx(m) {
+  const g = typeOf().rsig;
+  if (g?.kind !== RSIG.ROAR) return;
+  const y = m.height * sim.rules.defense.hunter.ranged.beamMuzzleShare;
+  const e = sim.events.push(EV.MONSTER_FX, m.slot, RFX.ROAR, 0, m.x, y, m.z);
+  if (e) { e.d = -1; e.u = m.id; e.v = g.reach * (m.scale ?? 1); }
 }
 /** The invisible mech the tentacles hold (it stands far away otherwise) */
 function caught(x, z) { const o = sim.mechs[0]; o.x = o.prevX = x; o.z = o.prevZ = z; }
@@ -455,6 +594,7 @@ function rollTick(m, g, dt) {
 
 /** Hit event at a point of the body (weak = at its first weak spot); the view splashes its fluid and flashes */
 function hit(weak = false) {
+  if (isDrone()) { for (const f of flyers()) if (f.active) f.hp *= 0.99; return; }   // [C163] fewer HP: it flashes
   const m = monster();
   if (!m || !m.alive) return;
   const t = typeOf();
@@ -475,6 +615,7 @@ function hit(weak = false) {
 }
 
 function kill() {
+  if (isDrone()) { for (let k = 0; k < flyers().length; k++) endFlyer(k, RFX.FLYER_DOWN); st.t = 0; return; }   // [C163]
   const m = monster();
   if (!m || !m.alive) return;
   if (m.sig > 0) rollPhase(m, SIG.NONE, 0);   // [C156]
@@ -495,6 +636,12 @@ function tick() {
   sim.tick++;
   const m = monster();
   if (!m) { dispatchEvents(); return; }
+  if (isDrone()) {   // [C163]
+    if (modelReady()) droneTick(dt);
+    if (st.fire && sim.tick % DEV.fireEveryTicks === 0) hit(false);
+    dispatchEvents();
+    return;
+  }
   if (!m.active) {   // [C132 QA V2] gone after a death: the pause runs on, then it comes back
     st.t += dt;
     dispatchEvents();
@@ -652,6 +799,11 @@ function showInfo() {
 /** [C153] The jointed walk in numbers: how low it walks, whether its steps had to be shortened (strideScale < 1), feet up */
 function gaitInfo(mf, m) {
   const L = mf?.limbs;
+  if (isDrone()) {   // [C163]
+    const w = swarm();
+    return `flies (never walks)  in the air ${sim.monsters.fx.flyerCount}  drawn per LOD ${w?.fam?.model.lods.map((x) => x.n).join(' / ') ?? '-'}  ` +
+      `strike ${(100 * (w?.strike[0] ?? 0)).toFixed(0)} %  bank ${(((w?.roll[0] ?? 0) * 180) / Math.PI).toFixed(0)} deg  in the game ${w?.cfg.height ?? '-'} m high`;
+  }
   if (!L) return 'gait: not jointed (C119 / quad / biped)';
   const g = view.gait;
   let up = 0;
@@ -702,14 +854,17 @@ async function start() {
     ['roll', 'kutálení'], ['rollcrash', 'kutálení s nárazem'],   // [C156]
     ['move bite', 'kousnutí'], ['move hold', 'kousnutí + držení mecha'], ['move ranged', 'útok na dálku'],   // [C158]
     ['move special', 'zvláštní pohyb'], ['move tail', 'ocas'],
-    ['death', 'smrt (smyčka)']]) button(bar, l, () => setAnim(k === 'move special' && rollSig() ? 'roll' : k), 'anim', k);
+    ['death', 'smrt (smyčka)']]) st.walkOnly.push(button(bar, l, () => setAnim(k === 'move special' && rollSig() ? 'roll' : k), 'anim', k));
+  for (const [k, l] of [['air circle', 'let dokola'], ['air hover', 'vznášení na místě'], ['air attack', 'nálet a bodnutí'],   // [C163]
+    ['air down', 'sestřelení (smyčka)'], ['air swarm', 'celý roj (16)']]) st.airOnly.push(button(bar, l, () => setAnim(k), 'anim', k));
   button(bar, 'smrt 1×', () => kill());
   sep(bar);
   // [C153]
-  slider(bar, 'rychlost chůze ×', DEV.walkShare, '', (v) => { st.speedShare = v; });
-  slider(bar, 'otáčení', DEV.turnDeg, ' °/s', (v) => { st.turnDeg = v; });
+  st.walkOnly.push(...slider(bar, 'rychlost chůze ×', DEV.walkShare, '', (v) => { st.speedShare = v; }),
+    ...slider(bar, 'otáčení', DEV.turnDeg, ' °/s', (v) => { st.turnDeg = v; }));
   const slowBtn = button(bar, `zpomalit ${DEV.slowMotion}×`, () => { st.slow = !st.slow; slowBtn.classList.toggle('on', st.slow); });
   const boneBtn = button(bar, 'kosti a došlapy', () => { setBones(!st.bones); boneBtn.classList.toggle('on', st.bones); });
+  st.walkOnly.push(boneBtn);
   label(bar, 'kamera');
   for (const [k, l] of [['free', 'volná'], ['side', 'zboku'], ['front', 'zepředu']]) button(bar, l, () => setCam(k), 'cam', k);
   sep(bar);
@@ -722,6 +877,7 @@ async function start() {
   sep(bar);
   label(bar, 'LOD');
   for (const [k, l] of [[-1, 'auto'], [0, '0'], [1, '1']]) button(bar, l, () => setLod(k), 'lod', k);
+  st.airOnly.push(button(bar, '2', () => setLod(2), 'lod', 2));   // [C163] the flyer may have a middle one: 2 = the simplest
   sep(bar);
   label(bar, 'grafika');
   for (const t of ['full', 'reduced', 'minimal']) button(bar, t, () => setGraphics(t), 'gfx', t);

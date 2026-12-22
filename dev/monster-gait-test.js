@@ -104,7 +104,29 @@ const CASES = [
     tips: { shinL: [-0.254, 0, -0.405], shinR: [0.363, 0, -0.463], shinML: [-0.45, 0, 0.116], shinMR: [0.482, 0, 0.191], shinBL: [-0.188, 0, 0.462] },
     an: { gait: 'wave5', legs: { F: { style: 'spider' }, M: { style: 'spider' }, B: { style: 'spider' } }, stride: 0.35, duty: 0.78, lift: 0.08,
       roll: 2, yaw: 2, bob: 0.01 }, attack: -10 },
+  // [C162] two legs: the pivots of docs/notes/c162-rig.md, box feet, the walk of the Warden's candidate
+  { name: '2 legs (Warden, monsterShapesNext.js)', speed: 3.2, w: 22, bones: bipedRig(), soles: bipedSoles(),
+    an: MONSTER_SHAPES.tyrant.anim.animal, attack: -8 },
 ];
+function bipedRig() {
+  const b = { body: { at: [0, 0.5, 0.03], parent: 'root' }, spine: { at: [0, 0.555, 0.03], parent: 'body' }, chest: { at: [0, 0.66, 0.04], parent: 'spine' },
+    neck: { at: [0, 0.8, 0.03], parent: 'chest' }, head: { at: [0, 0.855, 0.01], parent: 'neck' } };
+  for (const [S, s] of [['L', -1], ['R', 1]]) {
+    for (const [n, x, y, z, up] of [['clav', 0.06, 0.775, 0.04, 'chest'], ['arm', 0.155, 0.755, 0.04, 'clav'], ['fore', 0.185, 0.625, 0.04, 'arm'], ['hand', 0.24, 0.485, 0.02, 'fore'],
+      ['leg', 0.08, 0.49, 0.03, 'root'], ['shin', 0.11, 0.295, 0.01, 'leg'], ['paw', 0.14, 0.08, 0.04, 'shin'], ['toe', 0.145, 0.03, -0.03, 'paw']]) {
+      b[n + S] = { at: [s * x, y, z], parent: up === 'root' || up === 'chest' ? up : up + S };
+    }
+  }
+  return b;
+}
+function bipedSoles() {
+  const box = (s, w, h, z0, z1) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => [s * 0.142 + (i & 1 ? w : -w), i & 2 ? h : 0, i & 4 ? z1 : z0]);
+  const t = {};
+  for (const [S, s] of [['L', -1], ['R', 1]]) {   // the skin of the ball before the joint belongs to the toes
+    t[`paw${S}`] = box(s, 0.035, 0.06, -0.018, 0.085);
+    t[`toe${S}`] = box(s, 0.042, 0.035, -0.11, -0.03); }
+  return t;
+}
 
 /** How far the point (x, z) lies inside the outline of the points [x, z] (< 0 = outside) */
 function inside(x, z, pts) {
@@ -176,7 +198,7 @@ function drive(L, speed, seconds, path, slot) {
       if (!standing) air++;
       if (standing && !was[i]) { if (f > 0) r.steps++; held[i].clear(); }
       was[i] = standing ? 1 : 0;
-      const pts = l.paw ? L.soles[MONSTER_BONES[l.pawBone]].concat([l.F]) : [l.W];
+      const pts = l.paw ? L.soles[MONSTER_BONES[l.pawBone]].concat(l.toe >= 0 ? [] : [l.F]) : [l.W];
       const m = l.pawBone * FRAME;
       let low = Infinity;
       const at = pts.map((q) => {
@@ -188,6 +210,14 @@ function drive(L, speed, seconds, path, slot) {
         low = Math.min(low, Q[1]);
         return Q;
       });
+      if (l.toe >= 0) {   // [C162] toes with a joint of their own carry it too
+        const q = l.toe * FRAME, J = L.bones[MONSTER_BONES[l.toe]].at;
+        for (const p0 of L.soles[MONSTER_BONES[l.toe]]) {
+          const Q = [0, 1, 2].map((j) => o[q + 9 + j] + o[q + j * 3] * (p0[0] - J[0]) + o[q + j * 3 + 1] * (p0[1] - J[1]) + o[q + j * 3 + 2] * (p0[2] - J[2]));
+          low = Math.min(low, Q[1]);
+          at.push(Q);
+        }
+      }
       const ground = -(p.lift || 0) / w;
       r.under = Math.min(r.under, low - ground);
       if (l.paw) r.heel = Math.max(r.heel, Math.acos(Math.max(-1, Math.min(1, o[m + 4]))) * 180 / Math.PI);
@@ -373,7 +403,9 @@ export function monsterGaitChecks(report) {
   let bad = 0;
   const check = (ok, text) => { if (!ok) bad++; report(ok, text); };
   // bones and families
-  check(MONSTER_BONES.length === 37 && BI.sac === 18 && BI.legML === 19 && BI.tail3 === 36, `C153: 37 bones, the first 19 unchanged (sac ${BI.sac}, legML ${BI.legML}, tail3 ${BI.tail3})`);
+  check(MONSTER_BONES.length === 56 && BI.sac === 18 && BI.legML === 19 && BI.tail3 === 36 && BI.spine === 37 && BI.toeR === 46 && BI.toeBR === 48
+    && BI.chainL === 49 && BI.chainR3 === 54 && BI.hammer === 55,
+    `C153, C162: 56 bones, the first 37 unchanged (sac ${BI.sac}, legML ${BI.legML}, tail3 ${BI.tail3}, spine ${BI.spine}, toeR ${BI.toeR})`);
   const defense = ['hound', 'spitter', 'colossus'];
   check(defense.every((f) => !isLimbed(MONSTER_SHAPES[f].anim.animal)), 'C153: Runner, Spitter, Colossus stay on the C119 gait');
 
@@ -382,7 +414,7 @@ export function monsterGaitChecks(report) {
     const soles = cs.soles || solesOf(bones, cs.reach || T.claws);
     const L = compileLimbs(cs.an, bones, G, Object.assign(cs.pairs ? tipsOf(cs.hip, cs.pairs) : {}, cs.tips, soles));
     if (!L) { check(false, `${cs.name}: not compiled`); continue; }
-    L.soles = soles; L.w = cs.w || T.w;
+    L.soles = soles; L.w = cs.w || T.w; L.bones = bones;
     for (const l of L.legs) l.K = bones[MONSTER_BONES[l.shin]].at;
     const step = L.stride[0] * L.strideScale * L.w;
     const say = (r) => `slip ${(100 * r.slip / step).toFixed(3)} % of a step, paw's lowest point ${(100 * r.under).toFixed(2)} .. ` +
@@ -390,7 +422,8 @@ export function monsterGaitChecks(report) {
       `sag ${r.drop.toFixed(3)}, feet in the air <= ${r.airMost}, steps ${r.steps}, fastest knee ${r.jump.toFixed(3)}/frame` +
       (L.solo ? `, body inside the standing feet by ${r.hold.toFixed(3)}, moves ${r.sway.toFixed(4)}/frame` : '');
     // wave5 walking: one foot up at a time, the body always over the others
-    const solo = (r) => !L.solo || (r.airMost <= 1 && r.hold > T.holdMin);
+    // ([C162] two legs: one up at a time, the body cannot stay inside two feet)
+    const solo = (r) => !L.solo || (r.airMost <= 1 && (!!L.biped || r.hold > T.holdMin));
     const fine = (r, knee) => r.nan === 0 && r.slip <= T.slipShare * step && r.length < T.lengthTol && r.knee > knee && r.under > -T.underTol && r.over < T.floatTol;
 
     // rest: nothing but the IK on the rest feet = the rest pose

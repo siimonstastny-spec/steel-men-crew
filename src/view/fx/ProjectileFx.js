@@ -245,9 +245,10 @@ export class ProjectileFx {
 
   /**
    * A beam this frame (held arm laser / arc; flame cone for a model of scale_mode length). color -1 = model colour.
-   * half = cone half angle (rad, length mode). @returns false = not drawn
+   * half = cone half angle (rad, length mode); [C181] wide = x its width, white = 0..1 of the way to white (a beam growing
+   * hotter). @returns false = not drawn
    */
-  beamNow(name, v, fx, fy, fz, tx, ty, tz, half = 0) {
+  beamNow(name, v, fx, fy, fz, tx, ty, tz, half = 0, wide = 1, white = 0) {
     const b = this.batch(name);
     if (!b) return false;
     _d.set(tx - fx, ty - fy, tz - fz);
@@ -255,13 +256,14 @@ export class ProjectileFx {
     if (len < MIN_LENGTH) return true;
     _d.multiplyScalar(1 / len);
     _c.copy(v.color >= 0 ? _h.setHex(v.color) : b.baseColor);
+    if (white > 0) _c.lerp(_white, white);
     _p.set(fx, fy, fz);
     _q.setFromUnitVectors(AXIS_Z, _d);
     if (b.mode === 'length') {
       const cross = (len * Math.tan(half)) / Math.tan((b.coneDeg * DEG) / 2) * this.#pulse(b, this.time, 0);
       _s.set(cross, cross, len);
     } else if (b.mode === 'beam') {
-      const w = this.#beamWidth(b, v) * this.#pulse(b, this.time, 0);
+      const w = this.#beamWidth(b, v) * this.#pulse(b, this.time, 0) * wide;
       _s.set(w, w, len);
       if (b.flicker) this.#flicker(b, this.time, 0);
     } else return false;

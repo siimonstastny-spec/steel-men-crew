@@ -8,6 +8,9 @@
 // raised, the other arm fires; a mech without a shield arm unchanged; Shield / ShieldEnergy / ShieldLaser are all
 // raisable (bash only the physical Shield); the trigger never bashes, cmd.shieldBash only with a lowered physical shield;
 // no default key / pad button for shieldBash; a wreck raises nothing; determinism (commands and bots).
+// [C168] The employer's mech of campaign mission Z2 (data/campaign.json: Flak torso, Shield left) raises its shield by
+// fireLeft looking up as far as it can, and it takes shots falling from an aircraft's height; the drawn cockpit arm follows
+// the view pitch (src/view/cockpit/shieldAim.js, pure maths).
 
 import { ArenaSim, RESULT } from '../src/sim/ArenaSim.js';
 import { createCommand, shieldMountOf } from '../src/sim/mech.js';
@@ -21,6 +24,7 @@ import { LOADOUT_DATA, LOADOUT_ROOT_URL } from '../src/config/loadout.js';
 import { buildCatalog, getPart, availableTo } from '../src/loadout/catalog.js';
 import { makeLoadout, summarize } from '../src/loadout/loadout.js';
 import { buildBalancePatch, mergeBalancePatch } from '../src/loadout/convert.js';
+import { turnAboutEye } from '../src/view/cockpit/shieldAim.js';   // [C168] (no three.js)
 
 const LANE_X = -50;          // duel arena: open lane x = -50 from z = 90 to z = -10 (as sim-test.js)
 const LANE_Z = 80;
@@ -30,6 +34,23 @@ const SHIELD_ABSORB = 0.5;   // test shield's own absorb (below balance armShiel
 const HIT = 40;              // damage of the geometric test hits
 const DET_TICKS = 30 * 60;   // bot determinism: 60 s
 const HASH_EVERY = 30;
+const AIR_SHOT = { ahead: 40, height: 22, every: 6, seconds: 3 };   // [C168] shots from a fighter's attack height (m, ticks, s)
+const DEG = Math.PI / 180;
+
+/**
+ * [C168] Where the camera (at the eye, pitched by `pitch`) sees point v of a raised arm group: the group at `base` with
+ * Euler XYZ (lift, 0, inward), turned about the eye by turnAboutEye. Camera space x / y / z (-z = ahead).
+ */
+function seenShieldPoint(v, base, eye, lift, inward, pitch) {
+  const pos = { ...base }, rot = { x: lift };
+  turnAboutEye(pos, rot, eye, pitch);
+  const cz = Math.cos(inward), sz = Math.sin(inward);
+  const x = v.x * cz - v.y * sz, y0 = v.x * sz + v.y * cz;   // Rz, then Rx
+  const cx = Math.cos(rot.x), sx = Math.sin(rot.x);
+  const y = y0 * cx - v.z * sx + pos.y - eye.y, z = y0 * sx + v.z * cx + pos.z - eye.z;
+  const cp = Math.cos(-pitch), sp = Math.sin(-pitch);        // into the pitched camera
+  return { x: x + pos.x - eye.x, y: y * cp - z * sp, z: y * sp + z * cp };
+}
 
 /** Puts a mech at (x, z) facing yaw (legs and torso) */
 function place(m, x, z, yaw) {
@@ -293,8 +314,52 @@ export async function shieldChecks({ check, log, balance, rules, duel }) {
       'C108: Shield, ShieldEnergy and ShieldLaser arms are all raised by their trigger (and the trigger never bashes)',
       rows.map((r) => `${r.id} (${r.faction}): raise ${r.raise}, up ${r.up}, blows ${r.blows}`).join('; '));
     check(sh.bash && !en.bash && !la.bash, 'C108: only the physical Shield arm can bash (armShields.bash)');
+
+    // [C168] the employer's mech of mission Z2, built as missionSession.js does, looking up as far as its torso lets it
+    const campaign = await fetchRoot('data/campaign.json');
+    const z2 = campaign.missions.find((m) => m.id === 'z2').mech;
+    const lo = makeLoadout(z2.faction, z2.legs, z2.torso, z2.armL, z2.armR);
+    const { patch } = buildBalancePatch(catalog, [{ id: 'c168z2', loadout: lo }]);
+    const b = mergeBalancePatch(balance, patch);
+    const s = new ArenaSim({ balance: b, arena: duel, rules, seed: 5,
+      match: resolveMatch(b, 'duel', { playerMech: 'c168z2', enemyMechs: ['standard'], enemies: 1 }) });
+    const p = s.player, e = s.mechs[1];
+    place(p, LANE_X, LANE_Z, 0);
+    place(e, LANE_X, LANE_Z - 80, Math.PI);
+    reset(cmd, 0);
+    cmd.fireLeft = true;
+    cmd.aimPitch = p.def.pitchUp;
+    for (let i = 0; i < s.hz; i++) s.step(cmd);
+    const up = p.shieldUp[0], pitch = p.pitch;
+    const gun = e.arms.find((a) => a.weapon.projectileSpeed > 0).weapon;
+    const sh0 = p.armShieldHp[0];
+    let covered = 0;
+    for (let i = 0; i < AIR_SHOT.seconds * s.hz; i++) {
+      if (i % AIR_SHOT.every === 0) {
+        s.fireProjectile(p.x, AIR_SHOT.height, p.z - AIR_SHOT.ahead, 0, p.def.aimY - AIR_SHOT.height, AIR_SHOT.ahead, gun, e.team, -1);
+      }
+      s.step(cmd);
+      covered += countEv(s, EV.ARM_SHIELD_HIT, 0);
+    }
+    check(up === 1 && Math.abs(pitch - p.def.pitchUp) < 1e-3 && covered > 0 && p.armShieldHp[0] < sh0,
+      'C168: the mech of mission Z2 raises its shield by fireLeft looking up at aircraft, shots from their height hit it',
+      `raise ${up}, pitch ${(pitch / DEG).toFixed(1)} deg, ${covered} covered hits, shield ${sh0} -> ${p.armShieldHp[0].toFixed(0)}`);
   } catch (err) {
     check(false, 'C108: workshop shield arms (catalog load / build)', String(err?.message ?? err));
+  }
+
+  // --- [C168] the cockpit's raised shield arm stays at the same place of the picture at every view pitch (AnimArms)
+  {
+    const eye = { x: 0, y: 3.2, z: -1.1 }, base = { x: -1.4, y: 2, z: -0.2 };   // m, about an Earth V2 mech (torso frame)
+    const points = [{ x: 0, y: 0, z: 0 }, { x: 0.3, y: -2.2, z: -0.4 }, { x: -0.9, y: -3.1, z: 0.6 }];
+    let worst = 0;
+    for (const deg of [-20, 10, 20, 33, 45]) {
+      for (const v of points) {
+        const a = seenShieldPoint(v, base, eye, 80 * DEG, 30 * DEG, 0), q = seenShieldPoint(v, base, eye, 80 * DEG, 30 * DEG, deg * DEG);
+        worst = Math.max(worst, Math.abs(a.x - q.x), Math.abs(a.y - q.y), Math.abs(a.z - q.z));
+      }
+    }
+    check(worst < 1e-9, 'C168: the raised shield arm is seen at the same place at every view pitch (turnAboutEye)', `worst ${worst.toExponential(1)} m`);
   }
 
   // --- determinism: the same commands = the same hashes; bots with shield arms (raise and lower again)

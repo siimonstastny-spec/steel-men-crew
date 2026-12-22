@@ -6,8 +6,8 @@
 //   const preview = new WorkshopPreview(hostElement);
 //   preview.setModel('mars', 0x3ea6ff);      // RTS model type (data/models.json mechTypes) + team colour; loads on demand
 //   preview.setModel('mars', 0x3ea6ff, loadout);   // [C62] + the loadout: its V2 parts (legs / torso / armL / armR part ids)
-//   preview.setCosmetics({ head: 'bunny_ears' });   // [C18] worn cosmetic pieces (null = none); kept across setModel
-//   preview.setFocus('head');                       // [C18] camera moves to a cosmetic slot (null = the whole mech again)
+//   preview.setCosmetics({ headSet: 'bunny_ears' });   // [C18] worn cosmetic pieces (null = none); kept across setModel
+//   preview.setFocus('headSet');                       // [C18] camera moves to a cosmetic slot (null = the whole mech again)
 //   preview.start();  ...  preview.stop();  preview.dispose();
 import * as THREE from 'three';
 import { MECH_PREVIEW } from '../config/loadout.js';
@@ -16,6 +16,7 @@ import { createFrameGate, followGraphics, rendererOptions } from '../core/Graphi
 import { ModelLibrary } from '../view/assets/ModelLibrary.js';
 import { mechModelKey } from '../view/assets/mechModelKey.js';   // [C62] V2 parts of the loadout
 import { CosmeticLibrary } from '../cosmetics/CosmeticLibrary.js';   // [C18]
+import { CosmeticFlames } from '../view/fx/CosmeticFlames.js';      // [C175] burning cosmetics (demon horns)
 import { sameCosmetics } from '../cosmetics/shape.js';
 import { getPaint, onPaintChange } from '../core/Profile.js';   // [C136] the active pilot's mech paint
 import { loadPaintPalette, paintColor, paintPaletteNow } from '../cosmetics/paints.js';
@@ -93,14 +94,15 @@ export class WorkshopPreview {
     this.library = new ModelLibrary();
     this.cosmetics = null;          // [C18] worn pieces { slot: id } | null
     this.cosmeticLibrary = null;    // created on the first worn piece
-    this.focus = 0;                 // [C18] 0 = whole mech, 1 = the focused slot (eased in between)
+    this.flames = new CosmeticFlames(this.scene);   // [C175] its mesh is made on the first flame
+    this.focus = 0;                // [C18] 0 = whole mech, 1 = the focused slot (eased in between)
     this.focusTo = 0;
     this.focusView = null;          // COSMETICS_VIEW.previewFocus entry of the slot (kept while moving back)
     this.ok = true;
   }
 
   /**
-   * [C18] Camera on a cosmetic slot ('head' ...) or on the whole mech (null). Slots without a framing in
+   * [C18] Camera on a cosmetic slot ('headSet' ...) or on the whole mech (null). Slots without a framing in
    * COSMETICS_VIEW.previewFocus keep the whole mech. The camera moves there over ~1 / previewFocusSpeed seconds.
    */
   setFocus(slot) {
@@ -215,6 +217,8 @@ export class WorkshopPreview {
     this.phase = (this.phase + dt * MECH_PREVIEW.swingHz) % 1;
     this.mech.root.rotation.y = Math.PI + this.yaw;     // the model faces -Z (arena): turned to the camera
     this.mech.setPose(0, 0, MECH_PREVIEW.armRaiseRad, Math.sin(this.phase * FULL_TURN) * MECH_PREVIEW.swingRad);
+    if (this.flames.begin(dt, this.camera)) this.flames.addModel(this.mech);   // [C175]
+    this.flames.end();
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -234,6 +238,7 @@ export class WorkshopPreview {
     this.mech = null;
     this.cosmeticLibrary?.dispose();   // [C18] after the mech that wore its pieces
     this.cosmeticLibrary = null;
+    this.flames.dispose();             // [C175]
     this.library.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss?.();

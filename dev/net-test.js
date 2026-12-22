@@ -62,7 +62,8 @@ const rules = { sim: ARENA_SIM, mech: MECH_SHAPE, targets: TARGET_SHAPES, ai: AR
 const HZ = ARENA_SIM.hz;
 const HEADLESS_FILES = ['steelfrontVote.js',   // [C128]
   'HostSession.js', 'ClientSession.js', 'protocol.js', 'packet.js', 'matchSetup.js', 'security.js',
-  'ClientPredictor.js', 'NetMirror.js', 'LinkProbe.js', 'LinkWatch.js'];
+  'ClientPredictor.js', 'NetMirror.js', 'LinkProbe.js', 'LinkWatch.js',
+  'shotOrigin.js'];   // [C168]
 const LOADOUT_TEST_SECONDS = 2;  // the host simulates a match with a workshop mech this long (no crash, mech used)
 const FORBIDDEN = /Math\.random|Date\.now|performance\.now|new Date\b|\bdocument\b|\bwindow\b|requestAnimationFrame|from\s+['"]three['"]|\bfetch\s*\(|localStorage/;
 const ANGLE_EPS = Math.PI / 32768 + 1e-9;
@@ -3288,7 +3289,7 @@ function testPilots() {
   const longName = 'W'.repeat(NET_LOBBY.nameMaxLength);
   const lobby8 = lobbyOf([4, 4], peers);
   for (const s of lobby8.slots) s.name = longName;
-  const plan8 = planMatch(data.balance, data.duel, lobby8, 'host', { catalog: cat, loadoutOf: () => ({ ...good, cosmetics: { head: 'bunny_ears' } }),
+  const plan8 = planMatch(data.balance, data.duel, lobby8, 'host', { catalog: cat, loadoutOf: () => ({ ...good, cosmetics: { headSet: 'bunny_ears' } }),
     pilotOf: () => ({ name: 'P'.repeat(PILOT_LIMITS.nameMax), level: maxLv, skills: fullSkills }), progression: prog });
   const p8 = plan8.ok ? startPayload({ seed: 'f'.repeat(16), lobby: lobby8, plan: plan8, dataHash: dataFingerprint(plan8.balance, data.duel),
     hostId: 'h'.repeat(20) }) : null;

@@ -11,7 +11,7 @@
 //
 // Same canvas / lock box / redraw rules as GlassHud (the base class); no allocation per frame.
 
-import { COCKPIT_GLASS_MERCURY } from '../../config.js';
+import { COCKPIT_GLASS_MERCURY, HUD_ARM_SHIELD } from '../../config.js';
 import { WEAPON_KIND } from '../../sim/world.js';
 import { LOCK } from '../../sim/lock.js';
 import { MONSTER_LOCK } from '../../sim/monsterRef.js';
@@ -123,6 +123,16 @@ export class GlassHudMercury extends GlassHud {
     ctx.closePath();
   }
 
+  /** [C172] Shield row's bar: the base bar with a bright head like the charge beam */
+  shieldBar(x, y, w, h, share, glow) {
+    super.shieldBar(x, y, w, h, share, glow);
+    if (share <= 0) return;
+    const head = HUD_ARM_SHIELD.glass.head;
+    this.ctx.globalAlpha = this.cfg.opacity;
+    this.ctx.fillStyle = this.cfg.light;
+    this.ctx.fillRect(x + Math.max(0, w * share - head), y, head, h);
+  }
+
   /** Filled path with a dark rim */
   fillRim(color) {
     const ctx = this.ctx, g = this.cfg;
@@ -180,6 +190,7 @@ export class GlassHudMercury extends GlassHud {
         : w.magazine > 0 ? `${this.armLabels[i]} ${arm.ammo}` : this.armLabels[i];
       this.label(text, x, Wp.y, g.fontSize, state === 0 ? glow : state === 1 ? g.hot : g.red, 'center', this.armMaxW());
       if (state === 3) continue;
+      this.drawArmShield(i, x, glow);   // [C172] in the place of the magazine dots (a shield arm has no magazine)
       const fill = state === 2 ? 0 : (Math.floor(sig / 4) % (g.steps + 1)) / g.steps;
       const bx = x - Wp.barW / 2, by = Wp.y + Wp.barDy;
       this.box(bx, by, Wp.barW, Wp.barH, g.off);
@@ -229,6 +240,7 @@ export class GlassHudMercury extends GlassHud {
     // legs direction: diamond under the tape
     this.diamondPath(cx + (v.legs / g.steps) * T.halfC, ty + T.markerDy, T.markerS);
     this.fillRim(glow);
+    this.drawCompass(cx, ty, glow, T.halfC);   // [C164] world directions under the legs marker
   }
 
   /** Slanted slats (drawing slats()): column at x (left edge), dir 1 = left side, -1 = right; `lit` from the bottom */

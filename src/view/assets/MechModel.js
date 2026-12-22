@@ -18,15 +18,17 @@
 //   animRoots                [C57] { legs, torso, armL, armR }: the loaded part roots (pelvis, torso body, upper arms) the
 //                            animation binds to the skeleton; mechType = the MechType (per-type animation cache)
 //
-// [C18] setCosmetics({ head: 'bunny_ears' }, cosmeticLibrary) attaches cosmetic pieces to the torso group (looks only; mount points
-// measured once per type: MechType.cosmeticAnchors / cosmeticUnit), setCosmeticsVisible(false) hides them (graphics level).
-// [C63] Skin shells (kind 'shell' / 'replace', e.g. the skull of slot headSkin) sit on the V2 head group as modelled in the
+// [C18] setCosmetics({ headSet: 'bunny_ears' }, cosmeticLibrary) attaches cosmetic pieces to the torso group (looks only; mount
+// points measured once per type: MechType.cosmeticAnchors / cosmeticUnit; [C177] the slot's anchor = COSMETIC_SLOT_ANCHOR),
+// setCosmeticsVisible(false) hides them (graphics level).
+// [C63] Skin shells (kind 'shell' / 'replace', e.g. the skull of slot makeup) sit on the V2 head group as modelled in the
 // torso file's coordinates; 'replace' hides the head meshes it stands in for while it is worn and visible.
+// [C175] A worn piece with fx flames lists its fire points in cosmeticFire (drawn by src/view/fx/CosmeticFlames.js, not here).
 // Geometry and base materials are shared through the ModelLibrary (never disposed here). Team colour is a shared material
 // per (source material, colour). A part that is damaged or flashing gets its own material copies on first use (rare).
 import * as THREE from 'three';
 import { MECH_SHAPE, MECH_MODEL, MODEL_FACING_YAW, MODEL_SOCKETS } from '../../config.js';
-import { COSMETICS_VIEW } from '../../config/cosmetics.js';   // [C18] until config.js re-exports it
+import { COSMETICS_VIEW, COSMETIC_SLOT_ANCHOR } from '../../config/cosmetics.js';   // [C18] until config.js re-exports it
 import { ANIM_NODES } from '../../config/anim.js';            // [C57] until config.js re-exports it
 import { measureTree, nodePosition, requireNode } from './measure.js';
 
@@ -41,7 +43,8 @@ const DEG = Math.PI / 180;
 const _cosOffset = new THREE.Vector3();
 
 /**
- * [C18] Mount points of the cosmetic slots in the model space of the torso (RTS units, before the facing turn / scale), measured
+ * [C18] Mount points (anchors; [C177] a slot finds its anchor through COSMETIC_SLOT_ANCHOR, the names are not slot ids) in the
+ * model space of the torso (RTS units, before the facing turn / scale), measured
  * once per type: head = top centre of the bounds of the head node (*_Head), else the top centre of the torso; back = the back face
  * of the torso; shoulderL / shoulderR = above the arm sockets. unit = the head height (placeholder pieces are sized by it).
  */
@@ -173,6 +176,7 @@ export class MechModel {
   #cosVisible = true;
   #cosHidden = [];        // [C63] torso objects hidden by a worn 'replace' piece (shown again when it comes off / is hidden)
   #cosSlots = [];         // [C63] shell meshes registered as torso slots (damage / flash like the head they cover)
+  #cosFire = [];          // [C175] worn groups with fire points: { group, unit, points } (see cosmeticFire)
   #disposed = false;
 
   constructor(type, teamColor) {
@@ -292,10 +296,32 @@ export class MechModel {
   /** [C18] Does the mech wear any attached piece now? */
   get hasCosmetics() { return this.#cosGroups.length > 0; }
 
+  /** [C175] Are the worn cosmetics shown (setCosmeticsVisible)? */
+  get cosmeticsVisible() { return this.#cosVisible; }
+
+  /**
+   * [C175] Worn pieces that burn (item fx 'flames'): [{ group, unit, points: [{ name, matrix, scale }] }] - group = the attached
+   * cosmetic group (its matrixWorld x point.matrix = the point in the world, +Y = the flame direction), unit = the flame size
+   * unit in the piece's own units (piece.fireUnit of the GLB, else one head unit), scale = fireScale. The live array (read it,
+   * do not keep or change it); empty when nothing burns. Read by src/view/fx/CosmeticFlames.js each frame.
+   */
+  get cosmeticFire() { return this.#cosFire; }
+
+  /**
+   * [C175] Registers the fire points of a worn piece with fx flames (event time only). unit = one head unit in the piece's
+   * units; the GLB's own extras fireUnit (C174: tuned to the horn, so the flames keep the same size against the horn on every
+   * mech type) wins over it.
+   */
+  #addFire(piece, group, unit) {
+    if (piece.fx?.type !== 'flames' || !(piece.fire?.length > 0)) return;
+    this.#cosFire.push({ group, unit: piece.fireUnit > 0 ? piece.fireUnit : unit, points: piece.fire });
+  }
+
   #clearCosmetics() {
     for (const g of this.#cosGroups) g.removeFromParent();
     this.#cosGroups.length = 0;
     this.#cosMeshes.length = 0;
+    this.#cosFire.length = 0;   // [C175]
     // [C63] the replaced head pieces come back; the shell slots leave the torso (their own damage copies are freed)
     for (const o of this.#cosHidden) o.visible = true;
     this.#cosHidden.length = 0;
@@ -346,6 +372,7 @@ export class MechModel {
     }
     head.add(group);
     this.#cosGroups.push(group);
+    this.#addFire(piece, group, this.#type.cosmeticUnit);   // [C175] torso file units (RTS units)
   }
 
   #buildCosmetics() {
@@ -369,9 +396,10 @@ export class MechModel {
       if (piece.slot !== slot) continue;
       if (piece.modelSet === 'v2' && !type.v2) continue;   // [C63] made for the V2 models only (an M1 type draws nothing)
       if (piece.kind === 'shell' || piece.kind === 'replace') { this.#attachShell(piece, slot); continue; }   // [C63]
-      const anchor = Object.hasOwn(type.cosmeticAnchors, slot) ? type.cosmeticAnchors[slot] : null;
+      const anchorName = Object.hasOwn(COSMETIC_SLOT_ANCHOR, slot) ? COSMETIC_SLOT_ANCHOR[slot] : null;   // [C177] slot -> anchor
+      const anchor = anchorName && Object.hasOwn(type.cosmeticAnchors, anchorName) ? type.cosmeticAnchors[anchorName] : null;
       if (!anchor) continue;
-      const fit = lib.fit(type.catalogType, slot);   // [C62] fits are per catalog model type, not per V2 file key
+      const fit = lib.fit(type.catalogType, slot, id);   // [C62] per catalog model type, not per V2 file key; [C175] the item's own fit first
       const group = new THREE.Group();
       group.name = `cosmetic:${slot}`;
       // model space of the torso (anchor + data offset) -> the torso group: scale to metres, turn to face -Z (as wrap())
@@ -388,6 +416,7 @@ export class MechModel {
       }
       this.torsoLean.add(group);   // [C57] leans with the torso (torsoLean = identity without animation)
       this.#cosGroups.push(group);
+      this.#addFire(piece, group, piece.relative ? 1 : type.cosmeticUnit);   // [C175] placeholder = head units, GLB = RTS units
     }
   }
 
@@ -448,6 +477,25 @@ export class MechModel {
     for (const slot of this.#slots[part]) this.#refresh(slot, part);
   }
 
+  /** [C181] Handle of a mesh of this model for setGlow (null = not a mesh of it). Construction only (searches). */
+  glowSlot(mesh) {
+    for (const part of MECH_PARTS) {
+      for (const slot of this.#slots[part]) if (slot.mesh === mesh) { slot.part = part; slot.level ??= 1; return slot; }
+    }
+    return null;
+  }
+
+  /**
+   * [C181] Light of one glowing mesh (glowSlot): 1 = as the material is, 0 = dark, above 1 = brighter. The mesh gets its own
+   * material copy while the light differs from 1 (as with damage / flash); no-op when unchanged (steps of 1 / 64).
+   */
+  setGlow(slot, level) {
+    const v = level > 0 ? Math.round(level * 64) / 64 : 0;
+    if (slot.level === v) return;
+    slot.level = v;
+    this.#refresh(slot, slot.part);
+  }
+
   /**
    * A copy of one arm (hanging pose, in the team colour) for flying debris; it sits at the arm's origin (the shoulder),
    * the caller positions and spins it. Shares geometry and materials: removing it from the scene is all the cleanup it needs.
@@ -478,7 +526,8 @@ export class MechModel {
   #refresh(slot, part) {
     const d = this.#damage[part];
     const f = this.#flash[part];
-    if (d <= 0 && f <= 0) {
+    const lit = slot.level ?? 1;   // [C181] setGlow
+    if (d <= 0 && f <= 0 && lit === 1) {
       slot.mesh.material = slot.base;
       return;
     }
@@ -490,8 +539,9 @@ export class MechModel {
     }
     const base = slot.base;
     m.color.copy(base.color).lerp(DAMAGED, d * MECH_MODEL.damagedTint);
+    if (lit < 1) m.color.multiplyScalar(lit);   // [C181] an unlit glow part is dark, not just without its light
     if (m.emissive && base.emissive) {
-      m.emissive.copy(base.emissive).multiplyScalar(1 - d);
+      m.emissive.copy(base.emissive).multiplyScalar((1 - d) * lit);
       m.emissiveIntensity = base.emissiveIntensity;
       if (f > 0) {
         m.emissive.lerp(FLASH, f);

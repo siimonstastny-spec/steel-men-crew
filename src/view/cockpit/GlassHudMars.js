@@ -13,7 +13,7 @@
 // Same canvas / lock box / redraw rules as GlassHud (the base class); no allocation per frame (the sight's distance text
 // is rebuilt only when the rounded distance changes).
 
-import { COCKPIT_GLASS_MARS } from '../../config.js';
+import { COCKPIT_GLASS_MARS, HUD_ARM_SHIELD } from '../../config.js';
 import { WEAPON_KIND } from '../../sim/world.js';
 import { LOCK } from '../../sim/lock.js';
 import { MONSTER_LOCK, isVehicleRef, vehicleOfRef } from '../../sim/monsterRef.js';
@@ -208,8 +208,24 @@ export class GlassHudMars extends GlassHud {
       this.group(x, Wp.y, this.sc, x, Wp.y + this.armDy);   // [C38] around its own centre ([C46 QA] raised over the targets)
       if (arm.weapon.magazine > 0) this.drawCounter(i, x, glow);
       else this.drawBlocks(i, x, glow);
+      this.drawArmShield(i, x, glow);   // [C172]
     }
     ctx.globalAlpha = 1;
+  }
+
+  /** [C172] Shield row's bar: the counter's dark box with its steel frame, filled in the glow */
+  shieldBar(x, y, w, h, share, glow) {
+    const ctx = this.ctx, g = this.cfg, Wp = g.weapons;
+    this.box(x, y, w, h, Wp.digitFill);
+    if (share > 0) {
+      ctx.globalAlpha = g.opacity * HUD_ARM_SHIELD.glass.fillAlpha;
+      ctx.fillStyle = glow;
+      ctx.fillRect(x, y, w * share, h);
+      ctx.globalAlpha = g.opacity;
+    }
+    ctx.lineWidth = Wp.digitStrokeWidth;
+    ctx.strokeStyle = Wp.digitStroke;
+    ctx.strokeRect(x, y, w, h);
   }
 
   /** Text and colour of arm i's label by its state (0 ready = the weapon, 1 reloading, 2 overheated, 3 lost) */
@@ -282,6 +298,7 @@ export class GlassHudMars extends GlassHud {
     }
     const lx = cx + (v.legs / g.steps) * T.halfC;
     this.box(lx - T.markerW / 2, ty - T.markerDy, T.markerW, T.markerH, g.light);
+    this.drawCompass(cx, ty, glow, T.halfC);   // [C164] world directions under the ticks
   }
 
   /** Square block column (drawing blocks()): left edge x, `lit` from the bottom */

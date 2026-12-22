@@ -108,6 +108,43 @@ export function weaponText(w) {
   return `${weaponTypeName(w.type)}${w.bash ? ` (${t('loadout.bash')})` : ''} · ${num(w.dps)}`;
 }
 
+// ---------------------------------------------------------------------------------------------------------------- [C180] new parts
+
+/** Name of a slot weapon (part.auxWeapon): its own text arena.aux.weapon.<rtsId> (stomp, drones, flak ...), else its kind */
+export const auxWeaponName = (aw) => tr(`arena.aux.weapon.${aw.rtsId}`, t(`arena.aux.kind.${aw.behavior}`));
+
+const percent = (share) => num(share * WORKSHOP_UI.percentScale);
+
+/**
+ * Workshop rows (texts) of the mechanics of the new parts: abilities commandAura, stability, reactor, cooling, harpoon, blink
+ * and the special arms (catalog weapon `def` = catalog.weapons[part.weapon.id]). `slot` = the label of the part's Q / E key
+ * (WorkshopScreen slotOf()). A text still missing in the i18n leaves its row out.
+ */
+export function mechanicRows(part, def, slot = '') {
+  const rows = [];
+  const add = (key, params) => { const s = tr(key, '', params); if (s) rows.push(s); };
+  for (const a of part.abilities ?? []) {
+    if (a.type === 'commandAura') add('workshop.ability.commandAura', { radius: num(a.radius ?? 0), rate: percent(a.attackSpeed ?? 0) });
+    else if (a.type === 'stability') add('workshop.ability.stability');
+    else if (a.type === 'reactor') add('workshop.ability.reactor', { max: percent(a.max ?? 0) });
+    else if (a.type === 'cooling') {
+      add('workshop.ability.cooling', { cooldown: percent(1 - (a.cooldownFactor ?? 1)), shield: percent((a.shieldRegenFactor ?? 1) - 1) });
+    } else if (a.type === 'harpoon') {
+      const d = (a.damagePerSecond?.physical ?? 0) + (a.damagePerSecond?.energy ?? 0);
+      add('workshop.act.harpoon', { slot, range: num(a.range ?? 0), damage: num(d), duration: num(a.duration ?? 0), cooldown: num(a.cooldown ?? 0) });
+    } else if (a.type === 'blink') add('workshop.act.blink', { slot, range: num(a.range ?? 0), cooldown: num(a.cooldown ?? 0) });
+  }
+  if (part.auxWeapon?.behavior === 'drone') add('workshop.mechanic.drones');
+  if (def?.burst > 1) add('workshop.mechanic.burst', { n: def.burst });
+  if (def?.armorPierce > 0) add('workshop.mechanic.armorPierce', { pct: percent(def.armorPierce) });
+  if (def?.armorShred) add('workshop.mechanic.armorShred', { pct: percent(def.armorShred.max), s: num(def.armorShred.duration) });
+  if (def?.ramp) add('workshop.mechanic.ramp', { max: num(def.ramp.max) });
+  if (def?.thrust) add('workshop.mechanic.thrust', { pct: percent(def.thrust.factor) });
+  if (def?.pass) add('workshop.mechanic.pass', { pct: percent(def.pass.factor) });
+  if (def?.sweepAll) add('workshop.mechanic.sweep', { m: num(def.reach) });
+  return rows;
+}
+
 /** Rows of the current loadout summary (HTML): label + value */
 export function summaryHtml(s) {
   const row = (key, value) => `<div class="st-row"><span>${t(`loadout.stat.${key}`)}</span><b>${value}</b></div>`;

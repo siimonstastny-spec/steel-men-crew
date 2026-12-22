@@ -2,10 +2,11 @@
 // Pure and deterministic (no I/O): the same raw data gives the same catalog on every machine.
 //
 //   const cat = buildCosmeticCatalog(raw, { factionIds: catalog.factionIds });
-//   getCosmetic(cat, 'bunny_ears')            // { id, slot, model, placeholder, factions: null | ['earth'], price: { currency, amount }, tags }
+//   getCosmetic(cat, 'bunny_ears')            // { id, slot, model, placeholder, factions: null | ['earth'], price: { currency, amount }, tags, fx: null | { type } }
 //   cosmeticFitsFaction(item, 'mars')         // factions null = every faction
-//   cosmeticsFor(cat, { slot: 'head', faction: 'mars' })
-//   cosmeticFit(cat, 'earth', 'head')         // { offset: [x, y, z], scale, rotation: [x, y, z] } (defaults filled in)
+//   cosmeticsFor(cat, { slot: 'headSet', faction: 'mars' })
+//   cosmeticFit(cat, 'earth', 'headSet')      // { offset: [x, y, z], scale, rotation: [x, y, z] } (defaults filled in)
+//   [C175] cosmeticFit(cat, 'earth', 'headSet', 'demon_horns')   // the item's own fit (item.fit.<type>) when it has one
 //   [C63] cosmeticVariant(item, 'mars')       // { model, kind, replaces, emissive, modelSet } of the mech model type or null
 //
 // [C63] An item may have `variants` per mech model type (data/models.json mechTypes id: earth, venus, mars, mercury), each
@@ -13,7 +14,8 @@
 // | 'shell' (a GLB in the coordinates of the torso file, drawn as it is) | 'replace' (a shell that hides the torso meshes named
 // in `replaces`). With opts.factionModels (faction id -> model type) a faction whose type has no variant is dropped
 // from the item's factions, so the shop / workshop never offer it there.
-import { COSMETIC_CURRENCIES, COSMETIC_CURRENCY, COSMETIC_FIT_DEFAULT, COSMETIC_KINDS, COSMETIC_LIMITS } from '../config/cosmetics.js';
+// [C175] An item may have `fx: { type }` (COSMETIC_FX_TYPES, e.g. flames = burning out of the piece's fire_* points): looks only.
+import { COSMETIC_CURRENCIES, COSMETIC_CURRENCY, COSMETIC_FIT_DEFAULT, COSMETIC_FX_TYPES, COSMETIC_KINDS, COSMETIC_LIMITS } from '../config/cosmetics.js';
 import { validCosmeticId, validCosmeticSlot } from './shape.js';
 import { PROGRESS_LIMITS } from '../config/loadout.js';   // [FN1] shape of a faction id
 
@@ -37,6 +39,9 @@ function cleanVariant(v, itemKind) {
   const modelSet = typeof v.modelSet === 'string' && MODEL_SET_RE.test(v.modelSet) ? v.modelSet : null;
   return Object.freeze({ model: v.model, kind, replaces: Object.freeze(replaces), emissive: v.emissive === true, modelSet });
 }
+
+/** [C175] effect of an item: { type } (frozen) or null (none / unknown type) */
+const cleanFx = (v) => (isObject(v) && COSMETIC_FX_TYPES.includes(v.type) ? Object.freeze({ type: v.type }) : null);
 
 const vec3 = (v, def) => (Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) ? [v[0], v[1], v[2]] : [...def]);
 
@@ -106,8 +111,19 @@ export function buildCosmeticCatalog(raw, { factionIds = null, factionModels = n
     }
     if (!model && !placeholder && !variants) { problems.push(`${id}: neither a model nor a placeholder`); continue; }
     const tags = (Array.isArray(it.tags) ? it.tags.filter((t) => typeof t === 'string' && TAG_RE.test(t)) : []).slice(0, L.maxTags);
+    const fx = cleanFx(it.fx);   // [C175]
+    if (it.fx !== undefined && it.fx !== null && !fx) problems.push(`${id}: unknown fx`);   // the item stays, without the effect
+    let fit = null;   // [C175] own fit per mech model type (over fit.<type>.<slot>)
+    if (isObject(it.fit)) {
+      const per = {};
+      for (const [type, f] of Object.entries(it.fit).slice(0, L.maxVariants)) {
+        if (TYPE_RE.test(type) && isObject(f)) per[type] = Object.freeze(cleanFit(f)); else problems.push(`${id}: bad fit "${type}"`);
+      }
+      if (Object.keys(per).length > 0) fit = Object.freeze(per);
+    }
     const item = Object.freeze({
       id, slot: it.slot, model, placeholder, kind, variants, factions: factions ? Object.freeze(factions) : null, price: Object.freeze(price), tags: Object.freeze(tags),
+      fx, fit,
     });
     cat.items[id] = item;
     cat.list.push(item);
@@ -147,8 +163,12 @@ export function cosmeticsFor(cat, { slot = null, faction = null } = {}) {
 /** Slots that have at least one item (the workshop row / shop filter show only these) */
 export const usedCosmeticSlots = (cat) => (cat?.slots ?? []).filter((s) => cat.list.some((it) => it.slot === s));
 
-/** Fit of a slot on a mech model type (data/models.json mechTypes id): data values or the defaults (a fresh object) */
-export function cosmeticFit(cat, modelType, slot) {
-  const f = cat?.fit?.[modelType]?.[slot];
+/**
+ * Fit of a slot on a mech model type (data/models.json mechTypes id): data values or the defaults (a fresh object).
+ * [C175] id = the worn item: its own fit for the type (item.fit.<type>) wins over fit.<type>.<slot>.
+ */
+export function cosmeticFit(cat, modelType, slot, id = null) {
+  const own = id ? getCosmetic(cat, id)?.fit : null;
+  const f = (own && typeof modelType === 'string' && Object.hasOwn(own, modelType) ? own[modelType] : null) ?? cat?.fit?.[modelType]?.[slot];
   return f ? { offset: [...f.offset], scale: f.scale, rotation: [...f.rotation] } : cleanFit(null);
 }

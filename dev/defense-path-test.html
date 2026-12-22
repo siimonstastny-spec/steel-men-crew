@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STEEL MEN: Crew – defense path test (dev)</title>
+  <style>
+    body { margin: 0; padding: 16px; background: #1b1d1f; color: #e6e9ec; font: 14px/1.5 ui-monospace, Consolas, monospace; }
+    .ok { color: #9fd49a; } .bad { color: #f08a6f; }
+  </style>
+</head>
+<body>
+  <pre id="out">running… (about a minute)</pre>
+  <script type="module">
+    // [C169] monsters overtake and use the width of the way: docs/notes/c169-defense-path.md
+    import { defensePathChecks } from './defense-path-checks.js';
+    import { ARENA_RULES } from '../src/config.js';
+
+    const out = document.getElementById('out');
+    const lines = [];
+    let failures = 0;
+    const log = (s) => { lines.push(s); out.innerHTML = lines.join('\n'); };
+    const check = (ok, label, detail = '') => {
+      if (!ok) failures++;
+      log(`<span class="${ok ? 'ok' : 'bad'}">${ok ? 'OK  ' : 'FAIL'}</span> ${label}${detail ? ` - ${detail}` : ''}`);
+    };
+    const load = async (p) => (await fetch(p)).json();
+    try {
+      const balance = await load('../data/balance.json');
+      balance.defense = await load('../data/defense.json');
+      const arenas = { defense: await load('../data/arenas/defense.json'), forefield: await load('../data/arenas/forefield.json') };
+      defensePathChecks({ check, log, balance, rules: ARENA_RULES, arenas });
+      log(failures ? `\n<span class="bad">${failures} check(s) failed</span>` : '\n<span class="ok">all checks passed</span>');
+    } catch (err) {
+      console.error(err);
+      log(`<span class="bad">ERROR</span> ${err?.stack || err}`);
+    }
+  </script>
+</body>
+</html>

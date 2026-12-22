@@ -16,6 +16,9 @@
 //   RAY     hitscan beam (leg laser, laser guns) piercing `pierceCount` bodies within pierceLength after the first hit,
 //           each further body x pierceFactor
 //   AREA    EMP around the mech: damage to every enemy mech / monster in the radius + stun (no aim)
+//           [C180] with `knockback` (Stomp legs): a stomp instead - damage + a throw away from the mech, vehicles too, on the move,
+//           whatever the torso looks at (EV.STOMP)
+//   DRONE   [C180] a salvo of homing drones, each on its own enemy (src/sim/drones.js picks them when the salvo starts)
 // A press fires a whole volley (burst shots auxWeapons.burstInterval apart, one ammo per volley); held = again as soon
 // as it is ready. stopsToFire weapons fire only while the mech stands (leg / side speed <= standSpeed); legs weapons
 // fire along the legs (horizontal) at the crosshair's height and only while the torso is within legArc of the legs.
@@ -39,6 +42,14 @@ import { WEAPON_KIND, TEAM } from './world.js';
 import { DEG_TO_RAD, lerp } from './math.js';
 import { Rng, seedFrom } from './Rng.js';   // [C85 fix] bot slot sets (prepareAuxWorld only, never per tick)
 import { capAuxRange } from './steelfrontWorld.js';   // [C123] Steelfront reduced ranges (preparation only)
+// [C180] stomp and drones of the new parts (functions only: import cycle safe)
+import { HARPOON_TARGET, PROJ_STYLE } from './events.js';
+import { bodyAt, bodySlots, hurtBody, mayHit } from './bodies.js';
+import { pickDroneTargets } from './drones.js';
+import { slotCooldownFactor } from './partMechanics.js';
+import { knockMech } from './activeAbilities.js';
+import { pushOutOfObstacles } from './obstacleGrid.js';
+import { clampToIsland, collideBarriers } from './barriers.js';
 
 /** Slot index of a part section (mech.aux[k], def.aux[k], command ABILITY_FLAGS[k]) */
 export const AUX_SLOT = Object.freeze({ TORSO: 0, LEGS: 1 });
@@ -46,9 +57,9 @@ export const AUX_SLOTS = 2;
 /** Command flag of each slot (src/sim/mech.js command, NET_QUANT.commandFlags) */
 export const ABILITY_FLAGS = Object.freeze(['ability1', 'ability2']);
 /** Behaviour of a slot weapon (prepared weapon .behavior; AUX_FIRE ev.d) */
-export const AUX_KIND = Object.freeze({ SHOT: 0, MISSILE: 1, SHELL: 2, RAY: 3, AREA: 4 });
+export const AUX_KIND = Object.freeze({ SHOT: 0, MISSILE: 1, SHELL: 2, RAY: 3, AREA: 4, DRONE: 5 });   // [C180] DRONE
 const KIND_OF_NAME = Object.freeze({ shot: AUX_KIND.SHOT, missile: AUX_KIND.MISSILE, shell: AUX_KIND.SHELL,
-  ray: AUX_KIND.RAY, area: AUX_KIND.AREA });
+  ray: AUX_KIND.RAY, area: AUX_KIND.AREA, drone: AUX_KIND.DRONE });
 /**
  * What a slot can do now (auxStatus; HUD on host and client): NONE = empty slot, READY, FIRING = a volley is on,
  * COOLDOWN, EMPTY = no ammo left (respawn / service refill), BUSY = wreck, stunned, service or building, BROKEN = the
@@ -60,6 +71,7 @@ export const AUX_STATUS = Object.freeze({ NONE: 0, READY: 1, FIRING: 2, COOLDOWN
 const EPS = 1e-6;
 const TIMER_SNAP = 1e-6;   // burst timer within this of 0 counts as run out (float sums of dt)
 const BODY_ID_STRIDE = 1024;   // ray: body id = surface x this + index (as weapons.js)
+const DRONE_SCRATCH = 24;      // [C180] places for a salvo's targets + the hidden enemies drones.js leaves out
 
 // ---------------------------------------------------------------------------------------------------------------- setup
 
@@ -130,6 +142,8 @@ function prepareAuxWeapon(id, raw, slot, R, ranges = null) {
     pierceFactor: num(a.pierce?.damageFactor, 1),
     pierceLength: num(a.pierce?.length, 0),
     stun: num(a.stun, 0),
+    knockback: Math.max(0, num(a.knockback, 0)),            // [C180] m an AREA weapon throws the bodies away (> 0 = a stomp)
+    leftoverFactor: num(a.multiTarget?.leftoverFactor, 1),  // [C180] DRONE: x damage of the drones without an own target
     ammo: Math.max(0, Math.round(num(ammo, R.ammoDefault))),
   };
 }
@@ -207,7 +221,9 @@ export function createAuxSlots() {
     // weapon = the definition's slot weapon these values belong to (a changed definition - team deathmatch loadout -
     // refills the slot), ammo = volleys left this life, cooldown s, burstLeft / burstTimer = shots of the running volley
     // and s to the next one, trigger = the command flag this tick, firedTick = the last shot's tick (view / HUD)
-    out.push({ weapon: null, ammo: 0, cooldown: 0, burstLeft: 0, burstTimer: 0, trigger: false, firedTick: -1 });
+    // [C180] targets / targetCount = the enemies of the running drone salvo (drones.js; refs of monsterRef.js)
+    out.push({ weapon: null, ammo: 0, cooldown: 0, burstLeft: 0, burstTimer: 0, trigger: false, firedTick: -1,
+      targets: new Float64Array(DRONE_SCRATCH), targetCount: 0 });
   }
   return out;
 }
@@ -222,6 +238,7 @@ export function resetAux(m) {
     s.weapon = m.def.aux ? m.def.aux[k] ?? null : null;
     s.ammo = s.weapon ? s.weapon.ammo : 0;
     s.cooldown = 0; s.burstLeft = 0; s.burstTimer = 0; s.trigger = false; s.firedTick = -1;
+    s.targetCount = 0;   // [C180]
   }
 }
 
@@ -279,7 +296,7 @@ export function auxStatus(rules, m, k) {
   if (m.stun > 0 || m.servicing || m.work > 0 || m.holdFire === true) return AUX_STATUS.BUSY;   // [C98 parley] holdFire
   if (k === AUX_SLOT.LEGS && !legsPresent(m)) return AUX_STATUS.BROKEN;
   if (w.stopsToFire && !standing(m, rules)) return AUX_STATUS.STOP;
-  if (k === AUX_SLOT.LEGS && Math.abs(m.twist) > rules.legArc) return AUX_STATUS.ARC;
+  if (k === AUX_SLOT.LEGS && Math.abs(m.twist) > rules.legArc && w.behavior !== AUX_KIND.AREA) return AUX_STATUS.ARC;   // [C180] a stomp has no direction
   return AUX_STATUS.READY;
 }
 
@@ -302,7 +319,9 @@ export function stepAux(sim, m, cmd, dt) {
     const shots = stepAuxSlot(R, m, k, cmd[ABILITY_FLAGS[k]] === true, dt);
     if (shots === 0) continue;
     const w = st[k].weapon;
-    for (let i = 0; i < shots; i++) fireOne(sim, m, k, w, R);
+    const first = w.burst - st[k].burstLeft - shots;   // [C180] which shot of the volley is the first one of this tick
+    if (first === 0 && w.behavior === AUX_KIND.DRONE) pickDroneTargets(sim, m, w, st[k]);
+    for (let i = 0; i < shots; i++) fireOne(sim, m, k, w, R, first + i);
     st[k].firedTick = sim.tick;
   }
 }
@@ -335,7 +354,8 @@ export function stepAuxSlot(R, m, k, trigger, dt) {
   } else {
     if (!trigger || auxStatus(R, m, k) !== AUX_STATUS.READY) return 0;
     s.ammo--;
-    s.cooldown = w.cooldown / m.fireRateFactor;   // weapons energy / pilot fire rate: faster like the arms
+    // weapons energy / pilot fire rate: faster like the arms; [C180] x cooling legs (1 = none)
+    s.cooldown = (w.cooldown / m.fireRateFactor) * slotCooldownFactor(m);
     s.burstLeft = w.burst;
     s.burstTimer = 0;
   }
@@ -378,9 +398,11 @@ function hitDamage(m, w) {
   return d;
 }
 
-function fireOne(sim, m, k, w, R) {
+/** One shot of slot k; n = its place in the volley (0 = the first) */
+function fireOne(sim, m, k, w, R, n) {
   m.stats.shots++;
-  if (w.behavior === AUX_KIND.AREA) { empBlast(sim, m, w, R); return; }
+  if (w.behavior === AUX_KIND.AREA) { if (w.knockback > 0) stomp(sim, m, w); else empBlast(sim, m, w, R); return; }
+  const spread = w.spread * m.spreadFactor;   // [C180] aura, damper legs (1 = none)
   aimPoint(sim, m, aim);
   auxMuzzle(sim.world, m, k, aim.eye, muzzle);
   const mx = muzzle.x, my = muzzle.y, mz = muzzle.z;
@@ -411,7 +433,7 @@ function fireOne(sim, m, k, w, R) {
     // + g dt / 2: the pool takes gravity off before it moves (semi-implicit step), so the shell lands on the point
     const vy = (ty - my) / flight + 0.5 * g * flight + 0.5 * g * sim.dt;
     let yaw = Math.atan2(-ux, -uz);
-    if (w.spread > 0) yaw += sim.spreadRoll() * w.spread;
+    if (w.spread > 0) yaw += sim.spreadRoll() * spread;
     const p = spawnShot(sim, m, w, mx, my, mz, -Math.sin(yaw) * vh, vy, -Math.cos(yaw) * vh, flight + R.shellLifeMargin);
     if (p) p.gravity = g;
     evC = flight;
@@ -420,15 +442,18 @@ function fireOne(sim, m, k, w, R) {
     // [C85 fix, review defect 7] the weapon's spread (data spreadDeg, like every other shot; the arm laser has 0)
     let yaw = Math.atan2(-dx, -dz);
     let pitch = Math.atan2(dy, Math.sqrt(dx * dx + dz * dz));
-    if (w.spread > 0) { yaw += sim.spreadRoll() * w.spread; pitch += sim.spreadRoll() * w.spread; }
+    if (w.spread > 0) { yaw += sim.spreadRoll() * spread; pitch += sim.spreadRoll() * spread; }
     const cp = Math.cos(pitch);
     fireRay(sim, m, w, R, mx, my, mz, -Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp);
     ex = rayEnd.x; ez = rayEnd.z;
     evC = rayEnd.y;   // [C85 fix] the ray end's height (view: sparks at the real end, not at the muzzle height)
+  } else if (w.behavior === AUX_KIND.DRONE) {   // [C180]
+    launchDrone(sim, m, m.aux[k], w, n, mx, my, mz, dx, dy, dz);
+    evC = n;   // which drone of the salvo (view: its chamber)
   } else {
     let yaw = Math.atan2(-dx, -dz);
     let pitch = Math.atan2(dy, Math.sqrt(dx * dx + dz * dz));
-    if (w.spread > 0) { yaw += sim.spreadRoll() * w.spread; pitch += sim.spreadRoll() * w.spread; }
+    if (w.spread > 0) { yaw += sim.spreadRoll() * spread; pitch += sim.spreadRoll() * spread; }
     const cp = Math.cos(pitch), v = w.speed;
     const p = spawnShot(sim, m, w, mx, my, mz, -Math.sin(yaw) * cp * v, Math.sin(pitch) * v, -Math.cos(yaw) * cp * v, w.life);
     if (p && w.behavior === AUX_KIND.MISSILE && w.homing && m.lockState === LOCK.LOCKED && m.lockTarget >= 0) {
@@ -445,6 +470,86 @@ function spawnShot(sim, m, w, x, y, z, vx, vy, vz, life) {
   const p = sim.projectiles.spawn(x, y, z, vx, vy, vz, life, m.team, m.index, hitDamage(m, w), w.kind);
   if (p) { p.dmgKind = w.damageKind; p.splash = w.splash; p.fx = w; p.fxId = p.id; }   // [C88] fx: visual only
   return p;
+}
+
+/**
+ * [C180] Drone n of a salvo: a homing projectile on its own target of s.targets, the ones left over on the first target with x
+ * leftoverFactor (nobody in sight: straight ahead). With a target it leaves fanned out by its place, so the salvo spreads before it homes.
+ */
+function launchDrone(sim, m, s, w, n, mx, my, mz, dx, dy, dz) {
+  const D = sim.world.parts?.drones;
+  if (!D) return;
+  const own = n < s.targetCount;
+  // [round 2] nobody to home on: no fan, straight at the crosshair point (a building, a tower)
+  const open = s.targetCount > 0 ? DRONE_FAN : 0;
+  const fan = w.burst > 1 ? (n / (w.burst - 1) - 0.5) * 2 * open : 0;
+  const yaw = Math.atan2(-dx, -dz) + fan;
+  const pitch = Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)) + open * 0.5;
+  const cp = Math.cos(pitch);
+  const p = spawnShot(sim, m, w, mx, my, mz, -Math.sin(yaw) * cp * D.speed, Math.sin(pitch) * D.speed, -Math.cos(yaw) * cp * D.speed,
+    (w.range / D.speed) * D.lifeShare);
+  if (!p) return;
+  p.style = PROJ_STYLE.DRONE;
+  if (s.targetCount === 0) return;
+  p.target = s.targets[own ? n : 0];
+  p.turnRate = D.turnRate;
+  p.maxSpeed = D.speed;
+  if (!own) p.damage *= w.leftoverFactor;
+}
+
+/** [C180] rad: the outer drones of a salvo leave this far to the sides, all of them half of it upwards */
+const DRONE_FAN = 0.5;
+
+// [C180] stomp scratch (= bodies.js createBody; no call while the module loads: import cycles)
+const body = { kind: 0, slot: -1, id: -1, ref: -1, x: 0, y: 0, z: 0, feet: 0, r: 0, h: 0, air: false };
+
+/**
+ * [C180] Stomp (Stomp legs): every enemy mech, monster and vehicle within the radius takes the damage and is thrown away from the
+ * mech: mechs all the way (damper legs not at all), monsters x knockMonster (heavy ones stay), ground vehicles x
+ * knockVehicle; in steps, so nobody is thrown through a wall. Allies and buildings nothing.
+ */
+function stomp(sim, m, w) {
+  const P = sim.world.parts;
+  const arena = sim.world.arena;
+  const feet = groundAt(arena, m.x, m.z) + m.alt;
+  const e = sim.events.push(EV.STOMP, m.index, 0, w.splash, m.x, feet, m.z);
+  if (e) e.d = m.index;
+  const damage = hitDamage(m, w);
+  const step = P ? P.knockStep : 1;
+  const n = bodySlots(sim);
+  for (let k = 0; k < n; k++) {
+    if (!bodyAt(sim, k, m.team, body) || !mayHit(sim, m, body)) continue;   // [round 2] no protected / neutral unit
+    const dx = body.x - m.x, dz = body.z - m.z;
+    const over = feet + body.h < body.feet ? body.feet - feet : body.feet + body.h < feet ? feet - body.feet - body.h : 0;   // m above / below
+    const reach = w.splash + (body.kind === HARPOON_TARGET.MECH ? 0 : body.r);
+    const d = Math.sqrt(dx * dx + dz * dz);
+    if (d * d + over * over > reach * reach) continue;
+    if (hurtBody(sim, body, damage, m.index, m.x, m.z, w.damageKind) !== AVOID.HIT) continue;   // [round 2] evaded: no throw either
+    const ux = d > EPS ? dx / d : -Math.sin(m.legYaw), uz = d > EPS ? dz / d : -Math.cos(m.legYaw);
+    throwBody(sim, body, ux, uz, w.knockback, step, P);
+  }
+}
+
+function throwBody(sim, b, ux, uz, dist, step, P) {
+  const arena = sim.world.arena;
+  if (b.kind === HARPOON_TARGET.MECH) {
+    const o = sim.mechs[b.slot];
+    if (!o.alive || o.protect > 0 || o.invulnerable || o.downed > 0 || o.pulledBy >= 0) return;
+    for (let left = dist; left > EPS; left -= step) knockMech(sim, o, ux, uz, Math.min(step, left), sim.world.act?.stepHeight ?? 0, true);
+    return;
+  }
+  const monster = b.kind === HARPOON_TARGET.MONSTER;
+  const o = monster ? sim.monsters.list[b.slot] : sim.vehicles.list[b.slot];
+  if (!o.alive || b.air || (monster && (o.heavy || o.boss || (o.y ?? 0) !== 0))) return;
+  for (let left = dist * (P ? (monster ? P.knockMonster : P.knockVehicle) : 1); left > EPS; left -= step) {
+    const s = Math.min(step, left);
+    o.x += ux * s; o.z += uz * s;
+    pushOutOfObstacles(arena, o, b.r, sim.rules.sim.gridCollideMargin);
+    if (arena.barriers) collideBarriers(arena, o, monster ? sim.monsters.team : o.team, b.r);
+    if (arena.water) clampToIsland(arena, o, b.r);
+    const lim = arena.half - b.r;
+    o.x = Math.max(-lim, Math.min(lim, o.x)); o.z = Math.max(-lim, Math.min(lim, o.z));
+  }
 }
 
 const rayEnd = { x: 0, y: 0, z: 0 };
@@ -646,6 +751,7 @@ export function hashAux(sim, add) {
     for (let k = 0; k < m.aux.length; k++) {
       const s = m.aux[k];
       add(s.ammo); add(s.cooldown); add(s.burstLeft); add(s.burstTimer); add(s.trigger ? 1 : 0);
+      if (s.weapon && s.weapon.behavior === AUX_KIND.DRONE) for (let i = 0; i < s.targetCount; i++) add(s.targets[i]);   // [C180]
     }
   }
   const pool = sim.monsters;

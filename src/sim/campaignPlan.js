@@ -74,7 +74,8 @@ import { BEHAVIOR_IDS, BEHAVIOR } from './vehicles.js';   // [C95]
 // [C97] Aircraft (block K7): a group with kind 'aircraft' names aircraft (balance.aircraft.types id), faction? (model race,
 // default earth), behavior? (raid | orbit | patrol, default raid), target? (zone id: raid = its attack runs cross it, orbit =
 // circles over it; both need one), route? (raid: the approach path before the first run; patrol: the path it flies round),
-// passes? (raid: attack runs before it leaves through its spawn point - out of the match, not destroyed; default
+// passes? (raid: attack runs before it leaves over the nearest suitable edge of the map ([C165] the shortest gentle way
+// out over low obstacles, not back to its spawn point) - out of the match, not destroyed; default
 // balance.aircraft.rules.defaultPasses), alt? (cruise height over the ground, m; default the type's), hp? (x the type's HP),
 // and points (spawn: outside the walls is fine, within balance.aircraft.rules.edgeMargin) / count / effect / side / ai /
 // protected as a vehicle group. Its units go to plan.vehicles with air: true (sim.vehicles.list; group.vehicle = true,
@@ -102,6 +103,14 @@ import { AIR_BEHAVIOR_IDS, AIR_BEHAVIOR } from './aircraft.js';
 // [C101] Boss phases: a mech group's phases? [{ hp, shield?, rage? }] (src/sim/boss.js head): below each hp share its
 // shield / rage change; trigger on bossPhase { group, phase (1 = the first threshold crossed), unit? } (TRIG.BOSS_PHASE:
 // a = group, b = unit (-1 = any), s = the phase). group.shieldShare = the group's own shield after the bossShield effect (HUD).
+// [C168] "First of several" (Z2: the next wave once the last one is gone, at a fixed time at the latest): a trigger's
+// or? [{ type, ..., delay? }] = further conditions, each like `on` and with a delay of its own (the trigger's `delay`
+// belongs to `on`). The first one met and through its delay fires the trigger, once; the others are over with it. With a
+// time in `on` that time is the latest start:
+//   { on: { type: 'time', s: 115 }, or: [{ type: 'groupDestroyed', groups: ['jets1'], delay: 10 }], do: [...] }
+// groupDestroyed groups? [ids] (instead of group) = every one of them is in the match and has no unit left: shot down, flew
+// off or withdrew; a group the plan left empty counts as gone, all of them empty = emptyOk decides.
+// groupSpawned { group } = the group came into the match (with a delay: so long after its arrival).
 import { computeCampaignDifficulty, difficultyChoices, scaledCount, DEFAULT_DIFFICULTY_CHOICE } from './campaignDifficulty.js';
 import { cleanBossPhases } from './boss.js';   // [C101]
 // [C99] limits of a group's speedShare / damageOut (data r5.json): [lowest, highest]
@@ -113,7 +122,7 @@ export const OBJ = Object.freeze({ REACH: 1, DESTROY: 2, BOSS: 3, DEFEND: 4, SUR
   SEARCH: 9 });   // [C97] 7, 8; [C99] search (stay in zones: search a place, plant a charge)
 /** Trigger kinds (plan.triggers[].on) */
 export const TRIG = Object.freeze({ START: 1, TIME: 2, ENTER: 3, OBJ_DONE: 4, OBJ_START: 5, OBJ_FAILED: 6, GROUP_DESTROYED: 7,
-  UNIT_DESTROYED: 8, GROUP_ENTER: 9, RETREATED: 10, SEARCHED: 11,
+  UNIT_DESTROYED: 8, GROUP_ENTER: 9, RETREATED: 10, SEARCHED: 11, GROUP_SPAWNED: 12,   // [C168] 12
   BOSS_PHASE: 21,      // [C95] groupEnter, [C98] retreated, [C99] searched; [C101] bossPhase (21: clear of C99 / C100 numbers)
   PARLEY: 31 });       // [C98 parley] (31: clear of C99 - C101 numbers)
 /** [C98 parley] sim.campaign.parleyState of a mech (and trigger parley's outcome codes: start = BLOCK, decide = DECIDE) */
@@ -148,7 +157,7 @@ const DEFAULT_RAID_HP = 100;   // [C97] a raid objective's integrity when the sc
 const TRIG_TYPES = Object.freeze({ start: TRIG.START, time: TRIG.TIME, enter: TRIG.ENTER, objectiveDone: TRIG.OBJ_DONE,
   objectiveStart: TRIG.OBJ_START, objectiveFailed: TRIG.OBJ_FAILED, groupDestroyed: TRIG.GROUP_DESTROYED,
   unitDestroyed: TRIG.UNIT_DESTROYED, groupEnter: TRIG.GROUP_ENTER, retreated: TRIG.RETREATED, searched: TRIG.SEARCHED,
-  bossPhase: TRIG.BOSS_PHASE, parley: TRIG.PARLEY });   // [C101]; [C98 parley]
+  bossPhase: TRIG.BOSS_PHASE, parley: TRIG.PARLEY, groupSpawned: TRIG.GROUP_SPAWNED });   // [C101]; [C98 parley]; [C168]
 const ACT_TYPES = Object.freeze({ spawn: ACT.SPAWN, radio: ACT.RADIO, objective: ACT.OBJECTIVE, win: ACT.WIN, lose: ACT.LOSE,
   board: ACT.BOARD, exitMech: ACT.EXIT_MECH, blast: ACT.BLAST, destroy: ACT.DESTROY, side: ACT.SIDE });   // [C94]; [C100] side
 /** [C94] exitMech: what happens to the mech left behind */
@@ -639,55 +648,65 @@ export function planCampaign(modeRules, ctx, mechOk = () => true, vehicleOk = nu
   // radio lines + triggers
   const radio = [];
   const triggers = [];
-  for (const [ti, tr] of (Array.isArray(script.triggers) ? script.triggers : []).entries()) {
-    const where = `trigger ${tr?.id ?? ti}`;
-    if (!isObj(tr) || !isObj(tr.on) || !Object.hasOwn(TRIG_TYPES, tr.on.type)) { problems.push(`${where}: bad "on"`); continue; }
-    const on = TRIG_TYPES[tr.on.type];
+  /** A condition of a trigger (its `on`, [C168] an item of its `or`) -> { on, a, b, s, groups }; null = bad / reported */
+  const triggerCondition = (o, where) => {
+    if (!isObj(o) || !Object.hasOwn(TRIG_TYPES, o.type)) { problems.push(`${where}: bad "on"`); return null; }
+    const on = TRIG_TYPES[o.type];
     let a = -1, b = -1;
-    let s = finite(tr.on.s) && tr.on.s >= 0 ? tr.on.s : 0;
-    if (on === TRIG.ENTER) a = zoneOf(tr.on.zone, where);
-    else if (on === TRIG.OBJ_DONE || on === TRIG.OBJ_START || on === TRIG.OBJ_FAILED) a = objOf(tr.on.objective, where);
-    else if (on === TRIG.GROUP_DESTROYED || on === TRIG.UNIT_DESTROYED) a = groupOf(tr.on.group, where);
+    let s = finite(o.s) && o.s >= 0 ? o.s : 0;
+    let list = null;   // [C168] groupDestroyed groups: every one of them out
+    if (on === TRIG.ENTER) a = zoneOf(o.zone, where);
+    else if (on === TRIG.OBJ_DONE || on === TRIG.OBJ_START || on === TRIG.OBJ_FAILED) a = objOf(o.objective, where);
+    else if (on === TRIG.GROUP_DESTROYED && o.groups !== undefined) {
+      list = (Array.isArray(o.groups) ? o.groups : []).map((id) => groupOf(id, where));
+      if (list.length === 0) problems.push(`${where}: groups must be a list of group ids`);
+      if (list.length === 0 || list.some((gi) => gi < 0)) return null;
+      a = list[0];
+      Object.freeze(list);
+    } else if (on === TRIG.GROUP_DESTROYED || on === TRIG.UNIT_DESTROYED || on === TRIG.GROUP_SPAWNED) a = groupOf(o.group, where);
     // [C99] unit "any" (-1) = the first unit of the group destroyed, whichever it is
-    if (on === TRIG.UNIT_DESTROYED) b = tr.on.unit === 'any' ? -1 : Number.isInteger(tr.on.unit) && tr.on.unit >= 0 ? tr.on.unit : 0;
+    if (on === TRIG.UNIT_DESTROYED) b = o.unit === 'any' ? -1 : Number.isInteger(o.unit) && o.unit >= 0 ? o.unit : 0;
     if (on === TRIG.RETREATED) {   // [C98] a = group, b = unit (-1 = any of it)
-      a = groupOf(tr.on.group, where);
-      b = Number.isInteger(tr.on.unit) && tr.on.unit >= 0 ? tr.on.unit : -1;
-      if (a >= 0 && !groups[a].retreat) problems.push(`${where}: group "${tr.on.group}" has no retreat`);
+      a = groupOf(o.group, where);
+      b = Number.isInteger(o.unit) && o.unit >= 0 ? o.unit : -1;
+      if (a >= 0 && !groups[a].retreat) problems.push(`${where}: group "${o.group}" has no retreat`);
     }
     if (on === TRIG.SEARCHED) {   // [C99] a = search objective, b = index into its areas (-1 = any of its zones)
-      a = objOf(tr.on.objective, where);
+      a = objOf(o.objective, where);
       b = -1;
-      if (a >= 0 && objectives[a].type !== OBJ.SEARCH) { problems.push(`${where}: objective "${tr.on.objective}" is no search`); continue; }
-      if (a >= 0 && tr.on.zone !== undefined) {
-        const zi = zoneOf(tr.on.zone, where);
+      if (a >= 0 && objectives[a].type !== OBJ.SEARCH) { problems.push(`${where}: objective "${o.objective}" is no search`); return null; }
+      if (a >= 0 && o.zone !== undefined) {
+        const zi = zoneOf(o.zone, where);
         b = objectives[a].areas.indexOf(zi);
-        if (b < 0) { if (zi >= 0) problems.push(`${where}: zone "${tr.on.zone}" is not searched by "${tr.on.objective}"`); continue; }
+        if (b < 0) { if (zi >= 0) problems.push(`${where}: zone "${o.zone}" is not searched by "${o.objective}"`); return null; }
       }
     }
     if (on === TRIG.PARLEY) {   // [C98 parley] a = group, b = unit (-1 = any), s = outcome code (PARLEY.*; default start)
-      a = groupOf(tr.on.group, where);
-      b = Number.isInteger(tr.on.unit) && tr.on.unit >= 0 ? tr.on.unit : -1;
-      const outcome = tr.on.outcome ?? 'start';
-      if (!Object.hasOwn(PARLEY_OUTCOMES, outcome)) { problems.push(`${where}: parley outcome "${outcome}" (${Object.keys(PARLEY_OUTCOMES).join(' | ')})`); continue; }
+      a = groupOf(o.group, where);
+      b = Number.isInteger(o.unit) && o.unit >= 0 ? o.unit : -1;
+      const outcome = o.outcome ?? 'start';
+      if (!Object.hasOwn(PARLEY_OUTCOMES, outcome)) { problems.push(`${where}: parley outcome "${outcome}" (${Object.keys(PARLEY_OUTCOMES).join(' | ')})`); return null; }
       s = PARLEY_OUTCOMES[outcome];
-      if (a >= 0 && !groups[a].parley) problems.push(`${where}: group "${tr.on.group}" has no parley`);
+      if (a >= 0 && !groups[a].parley) problems.push(`${where}: group "${o.group}" has no parley`);
     }
     if (on === TRIG.BOSS_PHASE) {   // [C101] a = group, b = unit (-1 = any), s = phase (1..its phase count)
-      a = groupOf(tr.on.group, where);
-      b = Number.isInteger(tr.on.unit) && tr.on.unit >= 0 ? tr.on.unit : -1;
-      s = Number.isInteger(tr.on.phase) && tr.on.phase >= 1 ? tr.on.phase : 0;
-      if (a >= 0 && !(s >= 1 && s <= groups[a].phases.length)) { problems.push(`${where}: bossPhase needs phase 1..${groups[a].phases.length} of "${tr.on.group}"`); continue; }
+      a = groupOf(o.group, where);
+      b = Number.isInteger(o.unit) && o.unit >= 0 ? o.unit : -1;
+      s = Number.isInteger(o.phase) && o.phase >= 1 ? o.phase : 0;
+      if (a >= 0 && !(s >= 1 && s <= groups[a].phases.length)) { problems.push(`${where}: bossPhase needs phase 1..${groups[a].phases.length} of "${o.group}"`); return null; }
     }
     if (on === TRIG.GROUP_ENTER) {   // [C95] a = group, b = zone
-      a = groupOf(tr.on.group, where);
-      b = zoneOf(tr.on.zone, where);
-      if (b < 0) { if (b === -1) problems.push(`${where}: groupEnter needs a zone`); continue; }
+      a = groupOf(o.group, where);
+      b = zoneOf(o.zone, where);
+      if (b < 0) { if (b === -1) problems.push(`${where}: groupEnter needs a zone`); return null; }
     }
-    if (on === TRIG.TIME && !(s > 0)) s = 0;
-    if ((on === TRIG.ENTER || on === TRIG.OBJ_DONE || on === TRIG.OBJ_START || on === TRIG.OBJ_FAILED
-      || on === TRIG.GROUP_DESTROYED || on === TRIG.UNIT_DESTROYED || on === TRIG.GROUP_ENTER || on === TRIG.RETREATED
-      || on === TRIG.SEARCHED || on === TRIG.BOSS_PHASE || on === TRIG.PARLEY) && a < 0) continue;   // [C101] bossPhase; [C98] parley
+    if (a < 0 && on !== TRIG.START && on !== TRIG.TIME) return null;   // every other kind names a zone, an objective or a group
+    return { on, a, b, s, groups: list };
+  };
+  for (const [ti, tr] of (Array.isArray(script.triggers) ? script.triggers : []).entries()) {
+    const where = `trigger ${tr?.id ?? ti}`;
+    const first = isObj(tr) ? triggerCondition(tr.on, where) : (problems.push(`${where}: bad "on"`), null);
+    if (first === null) continue;
     const actions = [];
     for (const act of Array.isArray(tr.do) ? tr.do : []) {
       const type = isObj(act) ? ACT_TYPES[act.type] : undefined;
@@ -749,7 +768,17 @@ export function planCampaign(modeRules, ctx, mechOk = () => true, vehicleOk = nu
     }
     // [C98 QA V5] emptyOk: a groupDestroyed / unitDestroyed trigger on a group / unit not in the plan fires at once (default:
     // never - campaign.js triggerMet)
-    triggers.push({ on, a, b, s, delay: finite(tr.delay) && tr.delay > 0 ? tr.delay : 0, actions, emptyOk: tr.emptyOk === true });
+    // [C168] or: every condition is a plan trigger of its own (its delay runs on its own) with the same actions; from..to =
+    // the script trigger's range in plan.triggers: the first one through its delay fires, the others are over with it
+    const delayOf = (o) => (finite(o.delay) && o.delay > 0 ? o.delay : 0);
+    const ways = [{ ...first, delay: delayOf(tr) }];
+    if (tr.or !== undefined && !Array.isArray(tr.or)) problems.push(`${where}: or must be a list of conditions`);
+    for (const o of Array.isArray(tr.or) ? tr.or : []) {
+      const c = triggerCondition(o, `${where} or`);
+      if (c !== null) ways.push({ ...c, delay: delayOf(o) });
+    }
+    const from = triggers.length, to = from + ways.length;
+    for (const c of ways) triggers.push({ ...c, actions, emptyOk: tr.emptyOk === true, from, to });
   }
 
   if (objectives.length === 0) problems.push('script: no objective');

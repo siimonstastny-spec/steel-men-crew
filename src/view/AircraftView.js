@@ -218,9 +218,10 @@ export class AircraftView {
         if (lodCam) m.updateLod(Math.hypot(x - lodCam.position.x, y - lodCam.position.y, z - lodCam.position.z));
         m.tick(step);
       }
-      let roll = -v.bank * c.maxBankDeg * DEG_TO_RAD;
-      if (dead && v.falling) roll += ((this.sim.tick - v.deathTick) * this.sim.dt * c.wreckSpinDeg) * DEG_TO_RAD * (v.index & 1 ? 1 : -1);
-      it.root.rotation.set(v.pitch * c.maxPitchDeg * DEG_TO_RAD, yaw, landed ? 0 : roll);
+      // [C165] interpolated like the position (bank / pitch change every tick); + bank = left turn = left wing down = + z
+      let roll = lerp(v.prevBank, v.bank, alpha) * c.maxBankDeg * DEG_TO_RAD;
+      if (dead && v.falling) roll += (Math.max(0, this.sim.tick - v.deathTick - 1 + alpha) * this.sim.dt * c.wreckSpinDeg) * DEG_TO_RAD * (v.index & 1 ? 1 : -1);
+      it.root.rotation.set(lerp(v.prevPitch, v.pitch, alpha) * c.maxPitchDeg * DEG_TO_RAD, yaw, landed ? 0 : roll);
       const flicker = 1 + Math.sin(this.time * c.engineFlickerRate + i * c.engineFlickerPhaseStep) * c.engineFlicker * fxScale;
       for (let k = 0; k < it.glows.length; k++) {
         const g = it.glows[k];

@@ -10,7 +10,9 @@
 //                here only the phase's time and the dust); the others: the body squashed into a ball
 //                (ballSquash / ballWiden / ballSink), spinning by the rolled metres; dust trail; sparks at a crash
 //   burrow     - sinks nose down (the sim's y), dust while digging / surfacing, hidden underground; the warn circle
-//                (LeapMarkers) with dust and crack marks (InstancedMesh) growing as the burst nears
+//                (LeapMarkers) with dust and crack marks (InstancedMesh) growing as the burst nears. [C166] clods of earth
+//                (one InstancedMesh ring) fly off while it digs in / comes up and off the mound (a squashed half ball,
+//                InstancedMesh) that moves over it underground; their colour from setGroundColor (the map), else clodColor
 //   dive       - sinks into the sea (sim y), splash drops; hidden; splash drops in its warn circle
 //   pull       - tentacle cylinders (InstancedMesh) from the mouth: short while aiming, flying to the aim's end, to the
 //                dragged mech
@@ -24,12 +26,19 @@ import { lerp, clamp } from '../sim/math.js';
 import { EV } from '../sim/events.js';
 import { SIG, sigHidden } from '../sim/monsterSig.js';   // [C112 round 3] the import-free part
 import { SIG_KIND } from '../sim/defenseWorld.js';
+import { insideWater } from '../sim/barriers.js';   // [C166] clods on land, a splash in the water
 import { getRenderSettings } from '../core/Graphics.js';
 import { DEFENSE_VIEW } from '../config.js';
 
 const CRACK_LEN_STEPS = 5;     // crack lengths vary in this many steps round the star (a fixed pattern per slot) ...
 const CRACK_LEN_MIN = 0.6;     // ... from this share of the full length
 const TENTACLE_SEGMENTS = 6;   // stand-in cylinder sides
+const CLOD_DETAIL = 0;         // [C166] a clod = an icosahedron of this detail (20 faces)
+const MOUND_SEGMENTS = [12, 5]; // [C166] the mound's half ball (around, up)
+const CLOD_FRONT_SHARE = 0.7;  // [C166] digging in: the clods fly from this share of its radius ahead of it ...
+const CLOD_SPREAD_SHARE = 0.5; // ... within this share of its radius
+const CLOD_REST_LIFT = 0.5;    // [C166] a lying clod's middle is this share of its size over the ground
+const CLOD_AXES = 7;           // [C166] spin axes cycle through this many fixed directions (no per-clod vector)
 const HEAD_SEGMENTS = [12, 8]; // stand-in ball (width, height segments)
 const TIP_SPREAD_SHARE = 0.3;  // the tentacles' tips lie this share of their root spread apart
 const HEAD_BASE_COLOR = 0xffffff;   // the heads' material is white: the per-instance colour is the type's
@@ -41,6 +50,7 @@ const _v = new THREE.Vector3();
 const _a = new THREE.Vector3();
 const _b = new THREE.Vector3();
 const _s = new THREE.Vector3();
+const _col = new THREE.Color();   // [C166] a clod's colour
 const UP = new THREE.Vector3(0, 1, 0);
 
 /** Clip hook of each phase (type.sig.anim key), '' = none */
@@ -113,6 +123,40 @@ export class HunterSigView {
       depthWrite: false });
     this.cracks = this.instanced(this.crackGeo, this.crackMat, Math.max(1, cap * ncr));
     this.cracks.renderOrder = -1;
+    // [C166] clods of earth (a ring of particles: position, velocity, size, spin, s lying; one InstancedMesh) and the
+    // mound over a burrower underground (a squashed half ball per pool slot)
+    const ncl = Math.max(1, cfg.clodMax | 0);
+    this.clodCap = ncl;
+    this.clodNext = 0;
+    this.clodP = new Float32Array(ncl * 3);
+    this.clodV = new Float32Array(ncl * 3);
+    this.clodS = new Float32Array(ncl);       // size m, 0 = free
+    this.clodA = new Float32Array(ncl);       // spin angle rad
+    this.clodW = new Float32Array(ncl);       // spin rad/s
+    this.clodRest = new Float32Array(ncl);    // s lying on the ground, -1 = in flight
+    this.clodAcc = new Float32Array(cap);     // per pool slot: clods owed by a rate (fractions carry over)
+    this.clodGeo = new THREE.IcosahedronGeometry(1, CLOD_DETAIL);
+    this.clodMat = new THREE.MeshLambertMaterial({ color: HEAD_BASE_COLOR });
+    this.clods = this.instanced(this.clodGeo, this.clodMat, ncl);
+    this.clodColor = new THREE.Color(cfg.clodColor);
+    this.clodTint = new THREE.Color();
+    this.groundColorAt = null;   // setGroundColor: (x, z, color) => true when the map knows its ground there
+    this.moundGeo = new THREE.SphereGeometry(1, MOUND_SEGMENTS[0], MOUND_SEGMENTS[1], 0, TAU, 0, Math.PI / 2);
+    this.moundMat = new THREE.MeshLambertMaterial({ color: cfg.moundColor });
+    this.mounds = this.instanced(this.moundGeo, this.moundMat, cap);
+    this.axes = [];
+    for (let j = 0; j < CLOD_AXES; j++) {   // fixed spin axes (once, here)
+      const a = (j / CLOD_AXES) * TAU;
+      this.axes.push(new THREE.Vector3(Math.sin(a), 0.6 + 0.4 * Math.cos(a * 2), Math.cos(a)).normalize());
+    }
+  }
+
+  /**
+   * [C166] The clods take the colour of the ground where they fly off: fn(x, z, color) sets the THREE.Color and returns true
+   * where the map knows its ground (MapGround's surface there), false = clodColor. null = always clodColor.
+   */
+  setGroundColor(fn) {
+    this.groundColorAt = typeof fn === 'function' ? fn : null;
   }
 
   instanced(geo, mat, n) {
@@ -132,6 +176,7 @@ export class HunterSigView {
     this.shotS.fill(0);
     this.phase.fill(0);
     this.headTarget.fill(-1);
+    this.clodS.fill(0); this.clodAcc.fill(0); this.clodNext = 0;   // [C166]
     for (const mesh of this.meshes) mesh.count = 0;
   }
 
@@ -208,6 +253,7 @@ export class HunterSigView {
       case SIG.BURROW_SURFACE:
         this.warnS[s] = 0;
         if (fx) fx.splat(e.x, y, e.z, c.digDust * k, this.dustColor, size);
+        this.throwClods(m, e.x, e.z, Math.round(c.clodBurst * k), m.radius, 0, 0);   // [C166] the ground bursts open
         break;
       case SIG.DIVE_SINK:
         if (fx) fx.splat(e.x, y, e.z, c.bubbles * k, this.waterColor, size);
@@ -235,7 +281,7 @@ export class HunterSigView {
     const eff = getRenderSettings().effectScale ?? 1;
     const fx = frozen ? null : this.effects;
     const rng = this.rng;
-    let nt = 0, nh = 0, nc = 0;
+    let nt = 0, nh = 0, nc = 0, nm = 0;
     const tPer = Math.max(0, c.tentacles | 0);
     const crPer = Math.max(0, c.warnCracks | 0);
     for (let i = 0; i < list.length; i++) {
@@ -256,6 +302,29 @@ export class HunterSigView {
       if ((s === SIG.BURROW_DIG || s === SIG.BURROW_SURFACE) && fx && rng && rng.next() < c.digDust * eff * dt) {
         fx.splat(x + (rng.next() - 0.5) * m.radius * 2, this.fxHeight, z + (rng.next() - 0.5) * m.radius * 2, 1,
           this.dustColor, size);
+      }
+      // [C166] clods: from its front while it digs in (thrown back over it), round it while it comes up, off the mound
+      // while it moves underground; the mound over it there
+      if (!frozen && (s === SIG.BURROW_DIG || s === SIG.BURROW_SURFACE || s === SIG.BURROW_UNDER)) {
+        const dig = s === SIG.BURROW_DIG, under = s === SIG.BURROW_UNDER;
+        const rate = dig ? c.clodDigRate : under ? (moved > 0 ? c.clodUnderRate : 0) : c.clodRiseRate;
+        this.clodAcc[i] += rate * eff * dt;
+        const n = Math.floor(this.clodAcc[i]);
+        if (n > 0) {
+          this.clodAcc[i] -= n;
+          const fs = Math.sin(m.yaw), fc = Math.cos(m.yaw);
+          const ahead = dig ? m.radius * CLOD_FRONT_SHARE : 0;
+          const r = m.radius * (dig ? CLOD_SPREAD_SHARE : under ? c.moundWidthShare : 1);
+          this.throwClods(m, x - fs * ahead, z - fc * ahead, n, r, dig ? fs * CLOD_SPREAD_SHARE : 0, dig ? fc * CLOD_SPREAD_SHARE : 0);
+        }
+      } else this.clodAcc[i] = 0;
+      if ((s === SIG.BURROW_UNDER || s === SIG.BURROW_WARN) && nm < this.capacity && !insideWater(sim.world.arena, x, z)) {
+        const grow = s === SIG.BURROW_WARN && this.warnS[i] > 0 ? clamp(this.warnT[i] / this.warnS[i], 0, 1) : 0;
+        _q.setFromAxisAngle(UP, m.yaw);
+        _s.set(m.radius * c.moundWidthShare, m.height * c.moundHeight * (1 + c.moundGrowShare * grow), m.radius * c.moundLengthShare);
+        _v.set(x, 0, z);
+        _m.compose(_v, _q, _s);
+        this.mounds.setMatrixAt(nm++, _m);
       }
       // warn circle: dust (burrow) / drops (dive) inside, cracks growing as the burst nears
       if ((s === SIG.BURROW_WARN || s === SIG.DIVE_WARN) && this.warnS[i] > 0) {
@@ -293,6 +362,76 @@ export class HunterSigView {
     this.finish(this.tentacles, nt);
     this.finish(this.heads, nh);
     this.finish(this.cracks, nc);
+    this.finish(this.mounds, nm);
+    this.stepClods(frozen ? 0 : dt);
+  }
+
+  /**
+   * [C166] n clods from a disc of radius r round (x, z): up at clodUp, out from the middle at clodOut (+ that x (bx, bz):
+   * digging throws them back over it), sizes x its height (more small than large), earth of the ground there a little
+   * darker each. In the water a splash instead. Needs the view's rng (no particles without it).
+   */
+  throwClods(m, x, z, n, r, bx, bz) {
+    const rng = this.rng;
+    if (!rng || !(n > 0)) return;
+    const c = this.cfg;
+    if (insideWater(this.sim.world.arena, x, z)) {
+      if (this.effects) this.effects.splat(x, this.fxHeight, z, n, this.waterColor, this.sizeOf(m));
+      return;
+    }
+    const base = this.groundColorAt !== null && this.groundColorAt(x, z, this.clodTint) ? this.clodTint : this.clodColor;
+    const P = this.clodP, V = this.clodV;
+    for (let k = 0; k < n; k++) {
+      const i = this.clodNext;
+      this.clodNext = i + 1 < this.clodCap ? i + 1 : 0;
+      if (i >= this.clods.count) this.clods.count = i + 1;   // instances up to the highest slot ever used are drawn
+      const a = rng.next() * TAU, d = Math.sqrt(rng.next()) * r;
+      const sa = Math.sin(a), ca = Math.cos(a);
+      const out = lerp(c.clodOut[0], c.clodOut[1], rng.next());
+      const big = rng.next();
+      P[i * 3] = x + sa * d; P[i * 3 + 1] = this.fxHeight; P[i * 3 + 2] = z + ca * d;
+      V[i * 3] = (sa + bx) * out; V[i * 3 + 1] = lerp(c.clodUp[0], c.clodUp[1], rng.next()); V[i * 3 + 2] = (ca + bz) * out;
+      this.clodS[i] = m.height * lerp(c.clodSize[0], c.clodSize[1], big * big);
+      this.clodA[i] = rng.next() * TAU;
+      this.clodW[i] = (rng.next() * 2 - 1) * c.clodSpin;
+      this.clodRest[i] = -1;
+      _col.copy(base).multiplyScalar(1 - c.clodShade * rng.next());
+      this.clods.setColorAt(i, _col);
+    }
+    if (this.clods.instanceColor) this.clods.instanceColor.needsUpdate = true;
+  }
+
+  /** [C166] The clods fly (gravity), land, lie clodRest s and shrink away over clodShrink; dt 0 = frozen (drawn only) */
+  stepClods(dt) {
+    const mesh = this.clods;
+    const used = mesh.count;
+    if (used === 0) return;
+    const c = this.cfg;
+    const P = this.clodP, V = this.clodV;
+    const gone = c.clodRest + c.clodShrink;
+    for (let i = 0; i < used; i++) {
+      let s = this.clodS[i];
+      if (s > 0 && dt > 0) {
+        if (this.clodRest[i] < 0) {
+          V[i * 3 + 1] -= c.clodGravity * dt;
+          P[i * 3] += V[i * 3] * dt; P[i * 3 + 1] += V[i * 3 + 1] * dt; P[i * 3 + 2] += V[i * 3 + 2] * dt;
+          this.clodA[i] += this.clodW[i] * dt;
+          const floor = s * 0.5 * CLOD_REST_LIFT;
+          if (P[i * 3 + 1] <= floor && V[i * 3 + 1] < 0) { P[i * 3 + 1] = floor; this.clodRest[i] = 0; }
+        } else {
+          this.clodRest[i] += dt;
+          if (this.clodRest[i] >= gone) { this.clodS[i] = 0; s = 0; }
+        }
+      }
+      const rest = this.clodRest[i];
+      const k = s > 0 && rest > c.clodRest && c.clodShrink > 0 ? 1 - (rest - c.clodRest) / c.clodShrink : 1;
+      _q.setFromAxisAngle(this.axes[i % CLOD_AXES], this.clodA[i]);
+      _s.setScalar(s > 0 ? s * 0.5 * k : 0);
+      _v.set(P[i * 3], P[i * 3 + 1], P[i * 3 + 2]);
+      _m.compose(_v, _q, _s);
+      mesh.setMatrixAt(i, _m);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
   }
 
   /** Particle size of monster m (its height / DEFENSE_VIEW.fxRefHeight, at least half) */
@@ -376,5 +515,8 @@ export class HunterSigView {
     this.tentacleGeo.dispose(); this.tentacleMat.dispose();
     this.headGeo.dispose(); this.headMat.dispose();
     this.crackGeo.dispose(); this.crackMat.dispose();
+    this.clodGeo.dispose(); this.clodMat.dispose();     // [C166]
+    this.moundGeo.dispose(); this.moundMat.dispose();
+    this.groundColorAt = null;
   }
 }

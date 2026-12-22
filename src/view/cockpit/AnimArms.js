@@ -40,6 +40,10 @@ import { measureTree } from '../assets/measure.js';
 import { armSetOf } from '../assets/armSet.js';   // [C71]
 import { qualityTier } from './screens.js';
 import { buildWeaponGeometry, WEAPON_SLOTS } from './ArmsView.js';
+import { turnAboutEye } from './shieldAim.js';   // [C168]
+import { PartNodes, getPartNodeData } from '../PartNodes.js';   // [C181] moving nodes of the own arms (as MechsView)
+import { GRAPHICS } from '../../config.js';
+import { effectDensity } from '../../core/Graphics.js';
 
 const SIDES = ['armL', 'armR'];
 const FLASH_TYPES = new Set(['rapid', 'projectile', 'missile']);
@@ -126,7 +130,7 @@ function localMeshBox(node, out, skip = null) {
   _mL.copy(node.matrixWorld).invert();
   const walk = (o) => {
     for (const c of o.children) {
-      if (c.userData.gltfNode || c === skip) continue;
+      if (c.userData.gltfNode || c.userData.noGuard || c === skip) continue;   // [C181] noGuard: whip links, plasma ball
       if (c.isMesh) {
         const g = c.geometry;
         if (!g.boundingBox) g.computeBoundingBox();
@@ -143,7 +147,7 @@ function localMeshBox(node, out, skip = null) {
 function forNodeMeshes(node, skip, fn) {
   const walk = (o) => {
     for (const c of o.children) {
-      if (c.userData.gltfNode || c === skip) continue;
+      if (c.userData.gltfNode || c.userData.noGuard || c === skip) continue;   // [C181]
       if (c.isMesh) fn(c);
       walk(c);
     }
@@ -288,6 +292,9 @@ export class AnimArms {
     model.setArmRaise('armR', 0);
     this.animator = animLib.createAnimator(model);
     this.lib = animLib;
+    // [C181] barrels, drill, spear tip, whip ... (ArenaView waits for the table; null = nothing of these arms moves). Before
+    // the arms are measured: it marks the parts the guards must not see (userData.noGuard)
+    this.partNodes = PartNodes.create(model, getPartNodeData(), { armsOnly: true });
     // [C108] procedural raised-shield pose of the own arms (data/animation.json shield.procedural.cockpit, degrees)
     const PR = animLib.data?.shield?.procedural;
     const SP = PR?.cockpit;
@@ -539,6 +546,7 @@ export class AnimArms {
     const an = this.animator;
     const model = this.model;
     const root = model.root;
+    this.partNodes?.rest();   // [C181] the guards see the model's own shape, whatever moves now (the next pose() goes on)
     // keep the frame's pose
     this.savedPos.copy(root.position);
     this.savedQuat.copy(root.quaternion);
@@ -603,9 +611,14 @@ export class AnimArms {
     a.group.scale.setScalar(1);
     this.model.root.updateMatrixWorld(true);
     if (attack) an.setVariant(a.side, v0);
+    // [C181] arms of data/partNodes.json with launch sockets: their middle (each shot then flashes at its own, onFire) -
+    // the furthest vertex would be a fingertip beside the plasma ball, or one of two barrels
+    const socks = a.ownWeapon && this.partNodes?.specs[a.side] ? an.muzzles[a.side] : null;
+    a.sockets = socks?.length ? socks : null;
     // pass 1: the furthest forward vertex (world z of the root frame) over the fist and the forearm
     let node = null, minZ = Infinity;
-    for (const cand of MUZZLE_NODES) {
+    if (a.sockets) node = a.sockets[0].parent;
+    else for (const cand of MUZZLE_NODES) {
       const n = a[cand];
       forNodeMeshes(n, a.mount, (m) => {
         const pos = m.geometry.attributes.position;
@@ -616,7 +629,11 @@ export class AnimArms {
         }
       });
     }
-    if (!node) {
+    if (a.sockets) {   // [C181]
+      _muzzleAt.set(0, 0, 0);
+      for (const o of a.sockets) _muzzleAt.add(o.position);
+      _muzzleAt.divideScalar(a.sockets.length);
+    } else if (!node) {
       if (!localMeshBox(a.upper, _box, a.mount)) return;
       node = a.upper;
       _box.getCenter(_muzzleAt);
@@ -678,7 +695,8 @@ export class AnimArms {
     list.length = 0;
     for (const m of a.pauldron) list.push(m);
     a.nPauldron = list.length;
-    a.group.traverse((m) => { if (m.isMesh && m !== a.flash && !a.pauldron.includes(m)) list.push(m); });
+    // [C181] a whip lashes across the view (its blow), only the arm holding it is guarded
+    a.group.traverse((m) => { if (m.isMesh && m !== a.flash && !m.userData.noGuard && !a.pauldron.includes(m)) list.push(m); });
     const n = list.length;
     const nPo = o ? o.pauldron.length : 0;
     // point layout per sample (floats): pauldron meshes = hull support points, the rest = 8 box corners
@@ -998,6 +1016,9 @@ export class AnimArms {
         const S = this.shieldSide[a.side];
         a.group.rotation.x += S.lift * r;
         a.group.rotation.z -= a.sign * S.inward * r;   // QA C108: + sign moved the arm out (left x -1.92 -> -2.37)
+        // [C168] the view pitch does not move the arms (they hang on the torso): the raised shield follows it about the
+        // eye, else it sank out of the picture when looking up at aircraft (gone from ~35 deg) while it still covered
+        turnAboutEye(a.group.position, a.group.rotation, this.eye, this.lastPitch * r);
       }
       a.group.scale.setScalar(a.scale);
       a.body.position.z = a.bodyZ + a.kick;
@@ -1076,6 +1097,12 @@ export class AnimArms {
     this.animator.setSprint(!frozen && p.sprinting === true);
     this.lastPitch = pitch;
     this.animator.update(dtA, this.lastSpeed, pitch, this.inputs.armL, this.inputs.armR);
+    if (this.partNodes) {   // [C181]
+      let rampL = 0, rampR = 0;
+      if (p.beamRamp) for (const a of this.arms) { if (a.side === 'armL') rampL = p.beamRamp[a.index] ?? 0; else rampR = p.beamRamp[a.index] ?? 0; }
+      this.partNodes.update(dtA, this.inputs.armL, this.inputs.armR, p, rampL, rampR,
+        GRAPHICS.partNodes[effectDensity()] ?? GRAPHICS.partNodes.full);
+    }
     // [C108] raised shields of the own mech (simulation / snapshot state, per mount)
     const mounts = p.def.mounts;
     for (const a of this.arms) a.shield = p.shieldUp && mounts[a.index]?.shieldRaise ? p.shieldUp[a.index] : 0;
@@ -1158,11 +1185,20 @@ export class AnimArms {
 
   // ------------------------------------------------------------------------------------------------ events
 
-  /** A shot / blow of mount i (FIRE; on a network client the predicted one at once) */
-  onFire(i) {
+  /**
+   * A shot / blow of mount i (FIRE; on a network client the predicted one at once); [C181] barrel = the muzzle of an arm
+   * with several (EV.FIRE c)
+   */
+  onFire(i, barrel = 0) {
     const a = this.arms[i];
     if (!a || a.lost || a.broken) return;   // [C60] a broken arm does not fire (the sim neither)
     const c = this.cfg;
+    const k = a.side === 'armL' ? 0 : 1;
+    if (a.sockets?.length > 1 && this.partNodes?.barrels(k) > 1) {   // [C181] that barrel kicks and flashes
+      this.partNodes.setBarrel(k, barrel);
+      a.muzzle.position.copy(a.sockets[barrel % a.sockets.length].position).divideScalar(a.mount.scale.x);
+      a.muzzle.updateWorldMatrix(true, false);
+    }
     a.localFired = Math.floor(this.clock);
     a.kick = Math.min(c.recoilMax, a.kick + (this.A.extraRecoil[a.type] ?? 0));
     if (a.type === 'rapid') a.spinHold = c.barrelSpinHoldSeconds;
@@ -1248,6 +1284,7 @@ export class AnimArms {
   reset() {
     this.hitT = 0;
     this.clock = 0;
+    this.partNodes?.reset();   // [C181]
     for (const a of this.arms) {
       a.tracker.reset();
       a.localFired = -1;
@@ -1280,6 +1317,7 @@ export class AnimArms {
     this.disposed = true;
     // [C58 QA] also a half-built object (constructor threw): every part may be missing
     this.animator?.dispose();
+    this.partNodes?.dispose();   // [C181]
     for (const a of this.arms ?? []) { a.mount.removeFromParent(); a.glowMat.dispose(); }
     this.model?.dispose();   // shared geometry / materials stay in the ModelLibrary
     this.scene?.clear();

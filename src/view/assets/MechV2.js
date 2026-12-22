@@ -33,6 +33,8 @@ const ARM_SEGS = { upper: 'Upper', fore: 'Fore', fist: 'Fist' };
 const JOINT_OF = { thigh: 'hip', shin: 'knee', foot: 'ankle', upper: 'shoulder', fore: 'elbow', fist: 'wrist' };
 export const PIVOT_TOLERANCE = 0.05;   // model units: a pivot node of the file farther than this from the data `at` is warned (dev/models-v2-test.js uses it)
 const BASIC_SET = 'Basic';
+/** [C179] Named nodes of a part file the effects and the node animation look for (extras `node` = their joint) */
+export const PART_NODE = /^(anim|socket|glow|pst)_/;
 
 // ---------------------------------------------------------------------------------------------------------------- data
 
@@ -92,6 +94,22 @@ export function v2EyeInTorso(fac, torsoFile) {
 
 // ---------------------------------------------------------------------------------------------------------------- build
 
+/**
+ * [C179] Node name of a file as the Crew data knows it. The RTS renamed its mesh prefixes (X2_ -> Earth2_, Mars Y2_ -> Mars2_ ...)
+ * and only newer exports carry the new ones, so data `nodeNames` ([{ from: RegExp source, to }], first match) maps them back to
+ * the names the older files, the head pattern, the pivot lists and data/cosmetics.json `replaces` use. Others stay as they are.
+ */
+export function v2NodeName(fac, name) {
+  for (const r of fac?.nodeNames ?? []) {
+    const re = new RegExp(r.from);
+    if (re.test(name)) return name.replace(re, r.to);
+  }
+  return name;
+}
+
+/** [C179] Joint segment names a file may use besides `segments`: the faction's aliases + the file's own (wrong marks of an export) */
+export const v2SegmentAlias = (fac, file) => ({ ...(fac?.segmentAlias ?? {}), ...(fac?.segmentAliasByFile?.[file] ?? {}) });
+
 const vec = (a) => new THREE.Vector3(a?.[0] ?? 0, a?.[1] ?? 0, a?.[2] ?? 0);
 
 /**
@@ -149,13 +167,18 @@ const centreX = (o, box) => { box.setFromObject(o); return box.isEmpty() ? 0 : (
 /**
  * Builds the part tree of one V2 file. scene = the loaded glTF scene (cloned here, the source stays as loaded);
  * slot = 'legs' | 'torso' | 'armL' | 'armR'; fac = data/models-v2.json factions.<f>; segments = data `segments`.
+ * what = the file (data `parts` value): label of the warnings and key of segmentAliasByFile.
+ * [C179] Named nodes of the file (anim_*, glow_*, pst_* meshes, socket_* empties) stay in the tree under the joint of their
+ * extras `node`, with their name, place, rotation (axis = own +Y) and userData (extras move, chain, parent, glow_stage ...).
+ * They are direct children of the joint group, side by side as in the file (a chain is only named by extras `parent`).
  * Returns { root, warnings: [], side (arms: 'L' | 'R' of the geometry) }.
  */
 export function buildV2Part(source, slot, fac, segments, what = slot) {
   const scene = source.clone(true);
   scene.updateMatrixWorld(true);
+  if (fac.nodeNames) scene.traverse((o) => { o.name = v2NodeName(fac, o.name); });   // [C179]
   const warnings = [];
-  const alias = fac.segmentAlias ?? {};
+  const alias = v2SegmentAlias(fac, what);
   const box = new THREE.Box3();
   const items = [];   // { o, seg, nodeName }
   for (const o of [...scene.children]) {
@@ -164,6 +187,7 @@ export function buildV2Part(source, slot, fac, segments, what = slot) {
       let mesh = false;
       o.traverse((c) => { if (c.isMesh) mesh = true; });
       if (mesh) warnings.push(`${what}: mesh ${o.name} has no extras "node" (not drawn)`);
+      else if (PART_NODE.test(o.name)) warnings.push(`${what}: node ${o.name} has no extras "node" (left out)`);   // [C179]
       continue;
     }
     const seg = segments[nodeName];

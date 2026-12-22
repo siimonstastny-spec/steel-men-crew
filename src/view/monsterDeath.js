@@ -11,7 +11,7 @@
 // Units: unit space of monsterShapes.js (height 1, front -Z), y 0 = the ground, rad.
 
 import { MONSTER_BONES } from './assets/monsterShapes.js';
-import { FRAME, solveLeg } from './monsterGait.js';
+import { FRAME, solveLeg, toeFrame, ankleFrom } from './monsterGait.js';
 
 const BONES = MONSTER_BONES.length;
 const B = {};
@@ -43,11 +43,21 @@ const TAIL_FALL = 3, TAIL_RISE = 7;    // ... the same for a tail
 const PARTS = 32;               // turning parts remembered per slot: chains, rigid legs, knees
 const KEEP = 5;                 // numbers remembered per slot: the body's place, pitch and thrust of the last living frame
 
+// [C162] two legs: it goes down on its knees (the feet stay where they stood, on their toes), then falls on its chest
+const KNEEL_ROLL = -55 * RAD;   // the foot of a kneeling leg
+const KNEEL_SIDE = 0.8;          // a foot that stood ahead of / behind the other one comes this share of the way to their middle
+const KNEE_NEAR = 0.07;          // points this near the knee tell how thick it is (unit)
+const KNEE_THICK = 0.035;        // ... without any
+const CAPE_SLOPE = -3 * RAD;     // a cape on a lying back goes on along it, not down through it
+const CAPE_RISE = 15;            // rad per s: ... and its hem is laid on the ground fast (light cloth)
+
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, k) => a + (b - a) * k;
 const smooth = (k) => k * k * (3 - 2 * k);
 const isTail = (name) => /^tail/.test(name);
-const isLeg = (name) => /^(leg|shin|paw)/.test(name);
+const isLeg = (name) => /^(leg|shin|paw|toe)/.test(name);
+/** [C162] The trunk's own surface (the arms on it give way by themselves) */
+const TRUNK = { spine: ['spine', 'chest', 'clavL', 'clavR'], chest: ['chest', 'clavL', 'clavR'], clavL: ['clavL'], clavR: ['clavR'] };
 
 /**
  * What the dying body needs to know about a model: the outermost points of every bone, the bones under each one.
@@ -59,7 +69,7 @@ export function compileCorpse(geo, bones, limbs, keys) {
   const firm = keys[keys.length - 1].firm || [];
   const end = keys[keys.length - 1].body, roll = Array.isArray(end) ? end[1] || 0 : 0;
   const over = Math.abs(roll) > OVER_DEG ? Math.sign(roll) : 0;   // it ends on its side: all rigid legs point that way
-  const names = Object.keys(bones).filter((n) => B[n] !== undefined);
+  const names = Object.keys(bones).filter((n) => B[n] !== undefined && !/^chain/.test(n));   // [C162] a hand does not lie on its chain (monsterChains.js)
   const dirs = new Float64Array(DIRECTIONS * 3);
   for (let i = 0; i < DIRECTIONS; i++) {   // spread evenly (golden spiral)
     const y = 1 - (2 * (i + 0.5)) / DIRECTIONS, r = Math.sqrt(1 - y * y), a = i * 2.399963;
@@ -92,7 +102,7 @@ export function compileCorpse(geo, bones, limbs, keys) {
   const under = (n) => [n, ...names.filter((c) => bones[c].parent === n).reduce((l, c) => l.concat(under(c)), [])];
   const chain = [], legs = [];
   const jointed = new Set();
-  if (limbs) for (const l of limbs.legs) for (const b of [l.leg, l.shin, l.pawBone]) jointed.add(b);
+  if (limbs) for (const l of limbs.legs) for (const b of [l.leg, l.shin, l.pawBone, l.toe]) jointed.add(b);
   const rel = (n) => { const a = bones[n].at, p = bones[n].parent === 'root' ? [0, 0, 0] : bones[bones[n].parent].at; return [a[0] - p[0], a[1] - p[1], a[2] - p[2]]; };
   const body = bones.body.at;
   const walk = (parent) => {   // parents first
@@ -122,6 +132,12 @@ export function compileCorpse(geo, bones, limbs, keys) {
     c.upTail = c.tail ? chain.findIndex((q) => q.b === c.up && q.tail) : -1;   // the part before it (the chain has parents first)
     c.own = c.tail ? [c.b] : c.sub;
     c.slope = -Math.PI / 2;
+    if (limbs && (limbs.biped || limbs.quad || limbs.torso)) {   // [C162]
+      const own = TRUNK[MONSTER_BONES[c.b]];
+      if (own) c.own = own.filter((n) => bones[n]).map((n) => B[n]);
+      if (c.b !== B.hammer) c.own = c.own.filter((b) => b !== B.hammer);   // what the hand holds does not bear the arm, it is laid down by itself
+      if (c.tail && limbs.cape) { c.slope = CAPE_SLOPE; c.rise = CAPE_RISE; }
+    }
     if (!c.tail || c.up !== B.body) continue;
     const p = pts[c.b], q = pts[B.body];
     let far = 0;
@@ -143,10 +159,20 @@ export function compileCorpse(geo, bones, limbs, keys) {
       if (Math.hypot(p[i], p[i + 1], p[i + 2]) < ROOT_SHARE * far) rest.push(p[i] + at[0] - body[0], p[i + 1] + at[1] - body[1], p[i + 2] + at[2] - body[2]);
     }
   }
-  return { pts, most, chain, legs, body, over, rest: Float64Array.from(rest) };
+  return { pts, most, chain, legs, body, feet: limbs && limbs.quad && over !== 0 ? true : null, at: MONSTER_BONES.map((n) => (bones[n] ? bones[n].at : null)), over, rest: Float64Array.from(rest), knees: limbs && limbs.biped ? limbs.legs.map((l) => kneeOf(l, pts)) : null };
 }
 
-const _r = new Float64Array(9), _m9 = new Float64Array(9), _br = new Float64Array(9);
+/** [C162] A kneeling leg: thick = the knee over the ground, A = the ankle against the ground point of its foot, back = how far behind the knee */
+function kneeOf(l, pts) {
+  const p = pts[l.shin] || [], A = ankleFrom(l, KNEEL_ROLL);
+  let thick = 0;
+  for (let i = 0; i < p.length; i += 3) if (Math.abs(p[i + 1]) < KNEE_NEAR) thick = Math.max(thick, -p[i + 2]);
+  if (thick <= 0) thick = KNEE_THICK;
+  const up = A[1] - thick;
+  return { thick, A, back: Math.sqrt(Math.max(0, l.L2 * l.L2 - up * up)) };
+}
+
+const _r = new Float64Array(9), _m9 = new Float64Array(9), _br = new Float64Array(9), _on = new Float64Array(9);
 /** out = Rx(x) Ry(y) Rz(z) (THREE.Euler 'XYZ') */
 function euler(out, x, y, z) {
   const cx = Math.cos(x), sx = Math.sin(x), cy = Math.cos(y), sy = Math.sin(y), cz = Math.cos(z), sz = Math.sin(z);
@@ -172,7 +198,9 @@ export class MonsterDeath {
     this.t0 = 0; this.dt = 0;                        // solve(): the slot's first of them, the frame's s
     this.ys = new Float64Array(0); this.hs = new Float64Array(0);   // scratch: points about a root (height, along the lever)
     this.n = 0;
+    this.kneeK = 0; this.kneeZ = 0; this.kneeLie = 0;   // [C162] kneel()
     this.sub2 = new Int8Array(2);   // scratch: thigh, shin
+    this.foot2 = new Int8Array(2);  // ... paw, toes
   }
 
   /** The last living frame of monster `id`: where the body was drawn (unit), the root's pitch (rad) and thrust (m) */
@@ -279,7 +307,9 @@ export class MonsterDeath {
     let min = 0;
     for (let i = 0; i < p.length; i += 3) min = Math.min(min, F[b0 * FRAME + 3] * p[i] + F[b0 * FRAME + 4] * p[i + 1] + F[b0 * FRAME + 5] * p[i + 2]);
     const sx = kept ? K[o] : C.body[0], sy = kept ? K[o + 1] : C.body[1] + py[b0], sz = kept ? K[o + 2] : C.body[2];
-    const by = Math.max(-min, lerp(sy, -min, low)), bx = lerp(sx, C.body[0], e), bz = lerp(sz, C.body[2], e);
+    const by = Math.max(-min, lerp(sy, -min, low)), bx = lerp(sx, C.body[0], e);
+    const two = C.knees !== null;   // [C162]
+    const bz = two ? this.kneel(C, fam.limbs, gait, slot, sy, sz, by, x, z, yaw, w) : lerp(sz, C.body[2], e);
     F[b0 * FRAME + 9] = bx; F[b0 * FRAME + 10] = by; F[b0 * FRAME + 11] = bz;
     for (let i = 0; i < 9; i++) _br[i] = F[b0 * FRAME + i];
     // ---- the chains hanging on it
@@ -294,7 +324,10 @@ export class MonsterDeath {
     }
     for (let k = 0; k < C.chain.length; k++) this.giveWay(C, C.chain[k], k, C.chain[k].tail ? this.tailLimp : limp, 0);
     // ---- the legs
-    if (fam.limbs) for (let i = 0; i < fam.limbs.legs.length; i++) this.jointed(C, fam.limbs.legs[i], gait, slot, i, e, spread, x, z, yaw, w);
+    if (fam.limbs) for (let i = 0; i < fam.limbs.legs.length; i++) {
+      if (two) this.kneeling(C, fam.limbs.legs[i], gait, slot, i, x, z, yaw, w);
+      else this.jointed(C, fam.limbs.legs[i], gait, slot, i, e, spread, x, z, yaw, w);
+    }
     this.set(BONES, -1, 0, 0, 0, px[b0] * e, pr[b0] * e, pz[b0] * e);   // standing they do not turn with the body, lying they do
     for (let k = 0; k < C.legs.length; k++) this.place(C.legs[k], C, px, pz, pr);   // hips, then shins, paws
     for (let k = 0; k < C.legs.length; k++) if (C.legs[k].root) this.giveWay(C, C.legs[k], C.chain.length + k, C.over !== 0 ? limp : 0, e * spread);
@@ -346,7 +379,7 @@ export class MonsterDeath {
     }
     if (c.tail) {   // its turn together with the parts before it: their speeds do not add up to a whip
       const up = c.upTail < 0 ? 0 : this.turns[this.t0 + c.upTail];
-      a = this.ease(part, up + a, TAIL_FALL, TAIL_RISE) - up;
+      a = this.ease(part, up + a, TAIL_FALL, c.rise || TAIL_RISE) - up;
     } else a = this.ease(part, a);
     if (a === 0) return;
     axisTurn(-dz, 0, dx, a);   // from (dx, 0, dz) towards +Y
@@ -368,17 +401,57 @@ export class MonsterDeath {
     }
   }
 
-  /** A leg with joints: the foot slides outwards while the hip comes down (e 0..1), the knee stays over the ground */
-  jointed(C, l, gait, slot, i, e, spread, x, z, yaw, w) {
-    const F = this.out, g = gait.cfg, b0 = B.body * FRAME;
+  /**
+   * [C162] Where the body of a two-legged monster is (z, unit) when its hips are at the height its track gives: its feet stay,
+   * so it comes forwards over its knees, then the thighs stretch out behind it. Leaves kneeK (0 standing .. 1 on its knees) and
+   * kneeZ (the middle of the ankles). Body turned by F[body] at the height by; sy, sz = where it stood
+   */
+  kneel(C, L, gait, slot, sy, sz, by, x, z, yaw, w) {
+    const F = this.out, o = B.body * FRAME, n = L.legs.length;
+    let hy = 0, hz = 0, stood = 0, stoodZ = 0, knee = 0, back = 0, L1 = 0;
+    for (let i = 0; i < n; i++) {
+      const l = L.legs[i], rx = l.P[0] - C.body[0], ry = l.P[1] - C.body[1], rz = l.P[2] - C.body[2];
+      hy += (by + F[o + 3] * rx + F[o + 4] * ry + F[o + 5] * rz) / n; hz += (F[o + 6] * rx + F[o + 7] * ry + F[o + 8] * rz) / n;
+      stood += (sy + ry) / n; stoodZ += (sz + rz) / n;
+      knee += C.knees[i].thick / n; back += C.knees[i].back / n; L1 += l.L1 / n;
+    }
+    const down = L1 + knee, k = smooth(clamp((stood - hy) / Math.max(0.02, stood - down), 0, 1));
+    let az = 0;
+    for (let i = 0; i < n; i++) {
+      const l = L.legs[i], f = gait.foot(slot, i, l, x, z, yaw, w);
+      az += (f[2] + lerp(l.ankle0[2], C.knees[i].A[2], k)) / n;
+    }
+    const thigh = hy < down ? Math.sqrt(Math.max(0, L1 * L1 - (hy - knee) * (hy - knee))) : 0;
+    this.kneeK = k; this.kneeZ = az; this.kneeLie = clamp(thigh / L1, 0, 1);
+    return az - lerp(az - stoodZ, back + thigh, k) - hz;
+  }
+  /** [C162] A leg of it (kneel() before) */
+  kneeling(C, l, gait, slot, i, x, z, yaw, w) {
+    const F = this.out, b0 = B.body * FRAME, k = this.kneeK;
     const rx = l.P[0] - C.body[0], ry = l.P[1] - C.body[1], rz = l.P[2] - C.body[2];
     const hx = F[b0 + 9] + _br[0] * rx + _br[1] * ry + _br[2] * rz, hy = F[b0 + 10] + _br[3] * rx + _br[4] * ry + _br[5] * rz,
       hz = F[b0 + 11] + _br[6] * rx + _br[7] * ry + _br[8] * rz;
+    const f = gait.foot(slot, i, l, x, z, yaw, w), at = lerp(l.ankle0[2], C.knees[i].A[2], k);
+    const cz = lerp(f[2], this.kneeZ - at, k * lerp(KNEEL_SIDE, 1, this.kneeLie));   // lying down: side by side, else one knee is too low
+    solveLeg(l, gait.cfg, hx, hy, hz, f[0], l.F[1] + f[1] * (1 - k), cz, f[3], lerp(f[4], KNEEL_ROLL, k), _br, F);
+    toeFrame(l, 0, F);
+  }
+
+  /** A leg with joints: the foot slides outwards while the hip comes down (e 0..1), the knee stays over the ground */
+  jointed(C, l, gait, slot, i, e, spread, x, z, yaw, w) {
+    const F = this.out, g = gait.cfg, b0 = l.on * FRAME, at = l.on === B.body ? C.body : C.at[l.on];   // [C162] a shoulder goes with its blade
+    for (let j = 0; j < 9; j++) _on[j] = F[b0 + j];
+    const rx = l.P[0] - at[0], ry = l.P[1] - at[1], rz = l.P[2] - at[2];
+    const hx = F[b0 + 9] + _on[0] * rx + _on[1] * ry + _on[2] * rz, hy = F[b0 + 10] + _on[3] * rx + _on[4] * ry + _on[5] * rz,
+      hz = F[b0 + 11] + _on[6] * rx + _on[7] * ry + _on[8] * rz;
     // where the foot stood (killed in a leap: its rest place)
     const f = gait.foot(slot, i, l, x, z, yaw, w);
     const fyaw = f[3], ca = Math.cos(fyaw), sa = Math.sin(fyaw), A = l.ankle0;
     const ox = A[0] * ca + A[2] * sa, oz = -A[0] * sa + A[2] * ca;   // ankle against the ground point
-    const ay = l.F[1] + A[1] + f[1] * (1 - e), v = hy - ay, v2 = v * v;
+    // [C162] a four-legged one that goes over onto its side: its feet lie down with it
+    const tip = C.feet !== null ? Math.atan2(F[B.body * FRAME + 3], F[B.body * FRAME + 4]) * smooth(e) : 0;
+    const flat = tip !== 0 ? lerp(l.F[1] + A[1], this.footLow(C, l, tip), smooth(clamp(Math.abs(tip) / ROLLED, 0, 1))) : l.F[1] + A[1];
+    const ay = flat + f[1] * (1 - e), v = hy - ay, v2 = v * v;
     // outwards: the way the leg stands at rest
     let dx = l.W[0] - l.P[0], dz = l.W[2] - l.P[2], d = Math.hypot(dx, dz);
     if (C.over !== 0) {   // lying on its side: all of them on the side of the belly (the lower ones would lie under the body, the fore one across the jaw)
@@ -392,7 +465,13 @@ export class MonsterDeath {
     const want = clamp(q, Math.sqrt(Math.max(0, fold * fold - v2)), Math.sqrt(Math.max(0, l.reach * l.reach - v2)));
     if (q > 1e-4) { qx *= want / q; qz *= want / q; } else { qx = dx * want; qz = dz * want; }
     const rolled = f[4] * (1 - k);   // a foot folded in mid step straightens while the body falls
-    solveLeg(l, g, hx, hy, hz, hx + qx - ox, ay - A[1], hz + qz - oz, fyaw, rolled, _br, F);
+    solveLeg(l, g, hx, hy, hz, hx + qx - ox, ay - A[1], hz + qz - oz, fyaw, rolled, _on, F);
+    toeFrame(l, 0, F);   // [C162]
+    if (tip !== 0) {
+      this.foot2[0] = l.pawBone; this.foot2[1] = l.toe;
+      axisTurn(0, 0, 1, tip);
+      this.turn(this.foot2, l.toe >= 0 ? 2 : 1, F[l.pawBone * FRAME + 9], F[l.pawBone * FRAME + 10], F[l.pawBone * FRAME + 11]);
+    }
     if (Math.abs(rolled) > ROLLED) return;   // hardly started to fall: the ankle is not where the line below has it, the knee is high
     // the knee under the ground: the leg turns about the line hip - ankle
     const L = Math.sqrt(qx * qx + v2 + qz * qz);
@@ -401,6 +480,16 @@ export class MonsterDeath {
     this.sub2[0] = l.leg; this.sub2[1] = l.shin;
     const turned = this.kneeUp(C, l, ux, uy, uz, hx, hy, hz, this.turns[this.t0 + KNEES + i]), a = this.ease(KNEES + i, turned);
     if (a !== turned) { axisTurn(ux, uy, uz, a - turned); this.turn(this.sub2, 2, hx, hy, hz); }
+  }
+  /** [C162] How high the ankle of leg l is when its flat foot has tipped over by `tip` (rad about Z) and lies on the ground */
+  footLow(C, l, tip) {
+    const c = Math.cos(tip), s = Math.sin(tip);
+    let m = 0;
+    for (let k = 0; k < 2; k++) {
+      const p = C.pts[k === 0 ? l.pawBone : l.toe], x = k === 0 || !l.T ? 0 : l.T[0], y = k === 0 || !l.T ? 0 : l.T[1];
+      if (p) for (let i = 0; i < p.length; i += 3) m = Math.min(m, (p[i] + x) * s + (p[i + 1] + y) * c);
+    }
+    return -m;
   }
   /**
    * Turns thigh and shin about the line u through the hip until nothing of them is under the ground; returns the angle.

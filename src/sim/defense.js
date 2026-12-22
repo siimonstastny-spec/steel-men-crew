@@ -50,8 +50,8 @@
 
 import { EV } from './events.js';
 import { TEAM } from './world.js';   // [C105] the round lost to the monsters (Monster Hunter)
-import { createMonsterPool, resetMonsterPool, spawnMonster, startEmerge, MONSTER_STATE, preparePin, scaleMonster }
-  from './monsters.js';   // [C107] startEmerge, [C109] preparePin, [C115] scaleMonster
+import { createMonsterPool, resetMonsterPool, spawnMonster, startEmerge, MONSTER_STATE, preparePin, scaleMonster,
+  startArrival, hashFling, roomForMonster } from './monsters.js';   // [C107] startEmerge, [C109] preparePin, [C115] scaleMonster, [C166], [C162]
 import { HUNT_PICK } from './defenseWorld.js';   // [C115]
 import { Rng, seedFrom } from './Rng.js';         // [C115] the wave bag's own stream
 import { hashMechFlow } from './mechFlow.js';
@@ -438,9 +438,8 @@ export function stepWaves(sim, dt) {
     if (d.timer <= 0) startWave(sim, d.wave + 1);
     return;
   }
-  const pool = sim.monsters;
   d.spawnTimer -= dt;
-  while (d.spawnTimer <= 0 && (d.bossToSpawn > 0 || d.toSpawn > 0) && d.alive < w.maxAlive && pool.active < pool.capacity) {
+  while (d.spawnTimer <= 0 && (d.bossToSpawn > 0 || d.toSpawn > 0) && d.alive < w.maxAlive && roomForMonster(sim)) {
     if (!spawnNext(sim)) break;
     d.spawnTimer += w.spawnInterval;
   }
@@ -697,8 +696,9 @@ function spawnHunt(sim) {
     scaleMonster(sim, slot, h.scale, huntLeapScale(def, h.scale), s.atkNorm, pc.speedMul, pc.coolMul);
   }
   h.slot = slot; h.id = m.id; h.maxHp = m.maxHp; h.emerge = k;
-  // [C107] it rises out of the sea first (only a type with the C107 attacks: monsters.js stepHunter plays EMERGE)
-  if (def.types[h.type].hunt) startEmerge(sim, slot, def.hunter.emergeSeconds, def.hunter.emergeDepth);
+  // [C107] it rises out of the sea first (only a type with the C107 attacks: monsters.js stepHunter plays EMERGE);
+  // [C166] a type with arrival 'burrow' (its burrow in use) digs in there at once and comes up among the mechs instead
+  if (def.types[h.type].hunt && !startArrival(sim, slot)) startEmerge(sim, slot, def.hunter.emergeSeconds, def.hunter.emergeDepth);
   d.toSpawn = 0;
   d.spawned = 1;
   return true;
@@ -903,6 +903,8 @@ export function hashDefense(sim, add) {
     if (sim.world.defense.sigOn) for (let i = 0; i < sim.mechs.length; i++) add(sim.mechs[i].pulledBy);
     // [C113] ranged signatures: the mech statuses, zones, flyers (off: the hash as before C113)
     if (sim.world.defense.sigOn) hashRangedFx(sim, add);
+    // [C166] mechs a burrow's burst threw into the air (off: the hash as before C166)
+    if (sim.world.defense.sigOn) hashFling(sim, add);
   }
   const pool = sim.monsters;
   add(pool.nextId); add(pool.active);
@@ -925,6 +927,7 @@ export function hashDefense(sim, add) {
       if (sim.world.defense.sigOn) {   // [C112] signature moves (off: the hash as before C112)
         add(m.sig); add(m.sigT); add(m.sigCool); add(m.sigHp); add(m.sigTarget); add(m.sigX); add(m.sigZ);
         add(m.sigVX); add(m.sigVZ); add(m.sigLen); add(m.sigHits); add(m.sigCrash ? 1 : 0);
+        add(m.sigArrive ? 1 : 0);   // [C166]
       }
     }
   }

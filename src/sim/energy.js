@@ -11,6 +11,7 @@
 import { EV } from './events.js';
 import { lerp } from './math.js';
 import { pilotOf, upgradeCooling } from './pilot.js';   // block C16: pilot fireRate / shield multipliers; C78 upgrades
+import { shieldRechargeFactor } from './partMechanics.js';   // [C180]
 
 export const ENERGY_SHARES = 3;                 // shield, weapons, move
 const EVEN = 1 / ENERGY_SHARES;
@@ -55,7 +56,8 @@ function applyFactors(sim, p) {
   p.coolFactor = energyFactor(en.weapons, e.cooling) * upgradeCooling(p);   // C78: x the Defense cooling upgrade (1 = none)
   p.fireRateFactor = energyFactor(en.weapons, e.fireRate) * pilot.fireRate;
   p.shieldMax = sim.world.shield.max * energyFactor(en.shield, e.shieldCapacity) * pilot.shield;
-  p.shieldRegenFactor = energyFactor(en.shield, e.shieldRegen) * pilot.shield;
+  p.shieldRegenFactor = energyFactor(en.shield, e.shieldRegen) * pilot.shield * shieldRechargeFactor(p);   // [C180] cooling legs
+  if (p.rateBonus > 1) p.fireRateFactor *= p.rateBonus;   // [C180] command aura, reactor torso (partMechanics.js)
 }
 
 /** One tick: shares towards the command's split, factors, shield recharge, overload event */

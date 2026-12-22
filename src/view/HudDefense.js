@@ -104,6 +104,8 @@ export class HudDefense {
     this.hunter = !!sim.world.defense.hunter;
     if (this.hunter) { coreRow.style.display = 'none'; coreBar.style.display = 'none'; }
     this.bossBox = el('div', 'smc-def-boss', panel);
+    // [C166] per pool slot the id of the monster seen on the map (above the ground); 0 = none yet
+    this.bossSeen = this.hunter ? new Int32Array(sim.monsters.list.length) : null;
     this.bossName = el('div', 'smc-label', this.bossBox, '');
     const bossBar = el('div', 'smc-bar', this.bossBox);
     this.bossFill = el('div', 'smc-fill', bossBar);
@@ -1336,6 +1338,7 @@ export class HudDefense {
     this.resetPin();     // [C109]
     this.resetSig();     // [C112]
     this.resetRanged();  // [C113]
+    this.bossSeen?.fill(0);   // [C166] the pool's ids start again
   }
 
   /** [C60] Service prompt / SERVICE box / broken-arm line (DOM only on change) */
@@ -1504,12 +1507,19 @@ export class HudDefense {
     let boss = -1, bossShare = 0;
     if (this.hunter) {   // [C105] the living monster with the most HP (one per wave; a dying one of the last wave never)
       // [C134 QA] not while it is still coming (rising out of the sea, EMERGE): its name only once it is on the map
-      // (user 2026-12-15: "dopředu nebudeme psát, které to je")
+      // (user 2026-12-15: "dopředu nebudeme psát, které to je"); [C166] nor while a burrowing arrival digs in at its spawn
+      // and goes under (BURROW_DIG .. BURROW_WARN before it was ever up): its name once it bursts out among the mechs
       const list = sim.monsters.list;
+      const seen = this.bossSeen;
       let best = -1;
       for (let i = 0; i < list.length; i++) {
         const m = list[i];
-        if (!m.alive || m.state === MONSTER_STATE.EMERGE || m.maxHp <= best) continue;
+        if (!m.alive || m.maxHp <= best) continue;
+        if (seen[i] !== m.id) {
+          const s = m.sig;
+          if (m.state === MONSTER_STATE.EMERGE || s === SIG.BURROW_DIG || s === SIG.BURROW_UNDER || s === SIG.BURROW_WARN) continue;
+          seen[i] = m.id;
+        }
         best = m.maxHp; boss = m.type; bossShare = m.hp / m.maxHp;
       }
     } else if (d.bossAlive > 0) {

@@ -126,9 +126,26 @@ export function activeReadout(R, p, k, out) {
   out.status = activeStatus(R, p, k);
   const s = p.aux ? p.aux[k] : null;
   out.cooldown = a && s ? Math.max(0, s.cooldown) : 0;
-  out.active = !a ? 0 : a.kind === ACT_KIND.CLOAK ? Math.max(0, p.cloak)
+  out.active = !a ? 0 : a.kind === ACT_KIND.HARPOON ? Math.max(0, a.duration - p.harpoon.t)   // [C180] s the harpoon still holds
+    : a.kind === ACT_KIND.CLOAK ? Math.max(0, p.cloak)
     : p.actSlot === k && p.actMove !== 0 ? Math.max(0, p.actDur - p.actT) : 0;
   return out;
+}
+
+/**
+ * [C172] Durability of the shield on mech p's arm i (index in p.arms) in `steps`: -1 = the arm has no shield, 0 = broken,
+ * else 1 .. steps (any HP left is at least 1). The pool of p.def, so a Steelfront assembly / respawn loadout follows.
+ */
+export function armShieldSteps(p, i, steps) {
+  const k = p.arms[i].mount.index;
+  const max = p.def.mounts[k].shieldHp;
+  return max > 0 ? litOf(p.armShieldHp[k] / max, steps) : -1;
+}
+
+/** [C172] The mech has an arm with a shield (whole or broken) */
+export function hasArmShieldRow(p) {
+  for (let i = 0; i < p.arms.length; i++) if (p.def.mounts[p.arms[i].mount.index].shieldHp > 0) return true;
+  return false;
 }
 
 /** `count` lit of `slots` for a share 0..1 (any value above zero lights at least one) */

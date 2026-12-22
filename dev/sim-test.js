@@ -74,7 +74,8 @@ const SIM_FILES = ['ArenaSim.js', 'collision.js', 'damage.js', 'events.js', 'mat
   'vehicles.js',                    // block C95
   'aircraft.js',                    // block C97
   'campaignDifficulty.js', 'boss.js',   // blocks C96, C101 (coordinator)
-  'monsterPose.js', 'monsterPoseData.js', 'monsterCurlShape.js', 'monsterMoves.js'];   // blocks C157, C158
+  'monsterSteer.js',                // block C169
+  'monsterPose.js', 'monsterPoseData.js', 'monsterCurlShape.js', 'monsterMoves.js', 'monsterBiped.js', 'monsterQuad.js', 'monsterTorso.js'];   // blocks C157, C158, C162
 const TEAM_TICKS = 2700;         // 90 s of a team match (2 v 2, 4 v 4 bots)
 const TEAM_BRAIN_RESET_TICK = 900;   // brains re-initialised mid-round (host take-over, C7 point 6)
 const AI_FILES = ['MechBrain.js', 'navigation.js', 'DefenseBrain.js', 'bunkerNav.js', 'botLoadout.js',   // [C69]

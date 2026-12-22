@@ -19,8 +19,8 @@
 //     the minimap (SteelfrontMinimap, created by setArena(arenaData) from Arena.js).
 //
 //   const h = new HudSteelfront(root, t, sim);   h.setArena(arenaData);   h.setNames(names);   h.onEvent(e);
-//   - [C147] the money figure on a dark plate (readable over every cockpit frame / team colour) and, under it, the own
-//     arm shield bars (one per shield mount, stored HP share; hidden without an arm shield).
+//   - [C147] the money figure on a dark plate (readable over every cockpit frame / team colour). [C172] The own arm
+//     shield bars moved from here to the arm readouts of every mode (Hud.updateArmShield, GlassHud.drawArmShield).
 //
 //   h.update(dt);   h.reset();   h.dispose();   h.minimap (or null)
 import { EV } from '../sim/events.js';
@@ -95,10 +95,6 @@ const CSS = `
   color: #ffd75e; text-shadow: 0 1px 2px #000; white-space: nowrap; flex: 0 0 100%; text-align: center; }
 .smc-sf-cash { display: inline-block; padding: 1px 8px; border-radius: 3px; background: var(--smc-sf-cash-bg);
   color: var(--smc-sf-cash-fg); text-shadow: 0 0 2px #000, 0 0 2px #000, 0 1px 2px #000; }
-.smc-sf-arm { flex: 0 0 100%; display: flex; justify-content: center; align-items: center; gap: 5px; font-size: 11px;
-  color: var(--smc-sf-arm-fg); }
-.smc-sf-arm.smc-off { display: none; }
-.smc-sf-arm span { padding: 0 4px; border-radius: 2px; background: var(--smc-sf-cash-bg); }
 @media (max-width: 820px), (max-height: 420px) { .smc-sf-bar { width: 56px !important; } .smc-sf { gap: 3px 12px; } }
 .smc-sf-pop { position: absolute; left: calc(50% + 80px); top: 0; white-space: nowrap; color: #ffe9a0; font-size: 13px; display: none; }
 .smc-sf-gain { position: absolute; left: 50%; top: 50%; scale: var(--smc-hud-s, 1); transform-origin: 50% 100%; display: none;
@@ -144,16 +140,8 @@ export class HudSteelfront {
     // yellow frame): the figure sits on a dark plate in every cockpit / team colour (STEELFRONT_HUD.cash)
     this.box.style.setProperty('--smc-sf-cash-bg', H.cash.background);
     this.box.style.setProperty('--smc-sf-cash-fg', H.cash.color);
-    this.box.style.setProperty('--smc-sf-arm-fg', H.armShield.labelColor);
     this.moneyText = el('span', 'smc-sf-cash', this.moneyNode, '');
-    // [C147] own arm shield bars (one per shield mount; user: 'nevidím ... že by laser shield svítil při zásahu') - under
-    // the money; rebuilt when the assembly changes the own mech's arms (def changes), hidden without an arm shield
-    this.armNode = el('div', 'smc-sf-arm smc-off', this.box);
-    const armKey = 'sf.hud.armShield';
-    const armLabel = t(armKey);
-    if (armLabel !== armKey) el('span', '', this.armNode, armLabel);   // shown once the i18n has the key
-    this.armBars = [];   // { k: mount, fill, shown (0..1000 steps, -1 = force) }
-    this.armDef = null;
+    // [C172] the own arm shield bars of C147 were here: every mode shows them in the arm readouts now (Hud, GlassHud)
     this.teams = [own, own === 0 ? 1 : 0].map((team) => {
       const node = el('div', team === own ? 'smc-sf-team' : 'smc-sf-team smc-sf-enemy', this.box);
       const core = el('div', 'smc-sf-core', node);
@@ -411,7 +399,6 @@ export class HudSteelfront {
     }
     const money = moneyOf(sim, sim.playerIndex);
     if (money !== this.money) { this.money = money; this.moneyText.textContent = this.t('sf.hud.money', { n: money }); }
-    this.updateArmShield();   // [C147]
     for (let k = 0; k < this.pops.length; k++) {
       const p = this.pops[k];
       if (p.life <= 0) continue;
@@ -483,41 +470,6 @@ export class HudSteelfront {
     this.bossNode.textContent = text;
   }
 
-  /**
-   * [C147] Own arm shield bars: stored HP / the mount's pool (the same share raised and lowered, C145); a bar per shield
-   * mount, rebuilt only when the own mech's definition changes (assembly). DOM touched only when a bar's step changes.
-   */
-  updateArmShield() {
-    const m = this.sim.mechs[this.sim.playerIndex];
-    if (!m) return;
-    const A = H.armShield;
-    if (m.def !== this.armDef) {
-      this.armDef = m.def;
-      for (const b of this.armBars) b.bar.remove();
-      this.armBars.length = 0;
-      const mounts = m.def.mounts;
-      for (let k = 0; k < mounts.length; k++) {
-        if (!(mounts[k].shieldHp > 0)) continue;
-        const bar = el('div', 'smc-sf-bar', this.armNode);
-        bar.style.width = `${A.barWidthPx}px`;
-        bar.style.height = `${A.barHeightPx}px`;
-        const fill = el('div', 'smc-sf-fill', bar);
-        fill.style.background = A.color;
-        this.armBars.push({ k, bar, fill, shown: -1 });
-      }
-      this.armNode.classList.toggle('smc-off', this.armBars.length === 0);
-    }
-    for (let j = 0; j < this.armBars.length; j++) {
-      const b = this.armBars[j];
-      const max = m.def.mounts[b.k].shieldHp;
-      const share = m.alive && max > 0 ? Math.max(0, Math.min(1, m.armShieldHp[b.k] / max)) : 0;
-      const step = Math.round(share * A.steps);
-      if (step === b.shown) continue;
-      b.shown = step;
-      b.fill.style.width = `${(step / A.steps) * 100}%`;
-    }
-  }
-
   /** [C127] Touch screen (the minimap small in the corner): Arena.js every frame, acts on a change */
   setCompact(on) { this.minimap?.setCompact(on); }
 
@@ -525,7 +477,6 @@ export class HudSteelfront {
   reset() {
     for (const T of this.teams) { T.hp = -1; T.locked = null; for (const p of T.pips) p.alive = null; }
     this.money = null;
-    for (const b of this.armBars) b.shown = -1;   // [C147] read again
     this.waveShown = -2;   // [C124] forces the next update
     this.waveFlash = 0; this.waveNode.classList.remove('smc-flash');
     for (const p of this.pops) { p.life = 0; p.node.style.display = 'none'; }

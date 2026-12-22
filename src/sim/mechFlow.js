@@ -16,6 +16,7 @@
 //   -1 = none), builtTick, wantedTick }
 
 import { flowDirection } from './defenseWorld.js';
+import { hashSteer } from './monsterSteer.js';   // [C169]
 
 const EPS = 1e-6;
 const SQRT2 = Math.SQRT2;
@@ -96,6 +97,7 @@ export function createMechFlow(world, rules, mechCount) {
     // built for an older version is rebuilt even when its mech stayed in its cell
     cost: null,
     version: 0,
+    steer: null,   // [C169] Defense: the walking state of the monsters on these fields (monsterSteer.js), only for the hash
   };
 }
 
@@ -157,6 +159,7 @@ export function hashMechFlow(mf, add) {
     add(f.goal); add(f.builtTick); add(f.wantedTick);
     if (built) add(f.version);
   }
+  if (mf.steer) hashSteer(mf.steer, add);   // [C169] Defense only (Monster Hunter, Steelfront: the hash as before)
 }
 
 // ------------------------------------------------------------------------------------- mech reach (C75, QA C77)

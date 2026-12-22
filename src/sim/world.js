@@ -12,6 +12,9 @@ import { prepareAbilities, damageKindOf } from './abilities.js';   // block C83
 import { prepareSteelfront, capArmWeapon } from './steelfrontWorld.js';   // [C123] Steelfront
 import { MODEL_COLLISION, obstacleFromData } from './mapShapes.js';   // [C138] collision from the models
 import { buildObstacleGrid } from './obstacleGrid.js';                 // [C138] broadphase
+import { PROJ_STYLE } from './events.js';                              // [C180]
+import { preparePartRules } from './partMechanics.js';                 // [C180] balance.partMechanics
+import { buildReach } from './reach.js';                               // [C180] ground a blink may end on
 
 /** Weapon type ids (projectile.kind, view tracer style); acid / plasma = monster projectiles (block C24) */
 export const WEAPON_KIND = Object.freeze({ projectile: 0, rapid: 1, enemy: 2, missile: 3, melee: 4, laser: 5, acid: 6, plasma: 7 });
@@ -75,6 +78,39 @@ function prepareWeapon(id, w, raise = null, refill = null, kinds = null) {
     // laser (C4): damage and heat per second of beam
     dps: w.dps ?? 0,
     heatPerSec: w.heatPerSec ?? 0,
+    ...prepareMechanics(w),   // [C180]
+  };
+}
+
+/** Look of a weapon's projectiles by data name (weapons.<id>.projectileStyle -> PROJ_STYLE) */
+const STYLE_OF_NAME = Object.freeze({ drone: PROJ_STYLE.DRONE, orb: PROJ_STYLE.ORB });
+
+/**
+ * [C180] Special mechanics of the new arms (workshop records, src/loadout/catalog.js armMechanics; missing = none):
+ *   burst / burstInterval  shots of one press (double cannon: mech.js, alternating muzzles), the cycle keeps fireInterval per shot
+ *   armorPierce            share of armour its hits ignore; armorShred { amount, max, duration } armour debt (armorMods.js)
+ *   ramp { perSecond, max, resetAfter }  beam on the same target grows (weapons.js stepLaser)
+ *   thrust { count, length, factor, radius }  a blow goes on behind the struck body; pass { factor, radius } a ball through
+ *                          enemies (pierce.js); sweepAll = the blow's sweep reaches vehicles too and stops at walls
+ *   style                  PROJ_STYLE of its projectiles; special = the projectile carries some of these (ProjectilePool.mark)
+ *   mechanicShare          x the strength the mechanic adds to the plain numbers (shown DPS, bots' purchases)
+ */
+function prepareMechanics(w) {
+  const pos = (v, d) => (Number.isFinite(v) && v > 0 ? v : d);
+  const shred = w.armorShred && pos(w.armorShred.amount, 0) > 0
+    ? { amount: w.armorShred.amount, max: pos(w.armorShred.max, 0), duration: pos(w.armorShred.duration, 0) } : null;
+  const ramp = w.ramp && pos(w.ramp.max, 1) > 1
+    ? { perSecond: pos(w.ramp.perSecond, 0), max: w.ramp.max, resetAfter: pos(w.ramp.resetAfter, 0) } : null;
+  const thrust = w.thrust && pos(w.thrust.length, 0) > 0
+    ? { count: Math.round(pos(w.thrust.count, 1)), length: w.thrust.length, factor: pos(w.thrust.factor, 0), radius: pos(w.thrust.radius, 0) } : null;
+  const pass = w.pass ? { factor: pos(w.pass.factor, 0), radius: pos(w.pass.radius, 0) } : null;
+  const armorPierce = Math.min(1, pos(w.armorPierce, 0));
+  const style = STYLE_OF_NAME[w.projectileStyle] ?? PROJ_STYLE.NONE;
+  return {
+    burst: Math.max(1, Math.round(pos(w.burst, 1))), burstInterval: pos(w.burstInterval, 0),
+    armorPierce, armorShred: shred, ramp, thrust, pass, sweepAll: w.sweepAll === true, style,
+    special: armorPierce > 0 || shred !== null || pass !== null || style !== PROJ_STYLE.NONE,
+    mechanicShare: pos(w.mechanicShare, 1),
   };
 }
 
@@ -136,6 +172,8 @@ export function prepareMech(id, m, weapons, shape, damage) {
       torsoFrame: p.frame === 'torso',
       cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, cz: (z0 + z1) / 2,
       hitWeight: damage.hitWeights?.[p.id] ?? 0,
+      // [C180] armour term t its HP already holds, HP = base x (1 + t) (armorMods.js); undefined = balance.partMechanics.armor.mech
+      armorTerm: Number.isFinite(m.armorTerms?.[p.id]) ? Math.max(0, m.armorTerms[p.id]) : undefined,
     };
   });
   const partIndex = (pid) => {
@@ -198,6 +236,7 @@ export function prepareMech(id, m, weapons, shape, damage) {
     bound,               // ground radius around the pivot that contains every part (broad phase of hit tests)
     maxHp,                // sum of part HP (HUD integrity)
     aimY: parts[corePart].cy,   // height of the core's centre (AI aim, turret aim)
+    mass: m.mass > 0 && Number.isFinite(m.mass) ? m.mass : undefined,   // [C180] RTS mass of its parts (harpoon pull)
     pilot,                // block C16: pilot multipliers (pilot.js; NEUTRAL_PILOT = all 1)
     walkSpeed: m.walkSpeed * pilot.walkSpeed,
     reverseSpeed: m.reverseSpeed * pilot.walkSpeed,
@@ -519,6 +558,12 @@ export function buildWorld(balance, a, match, rules) {
     // [C105] match.hunter: data/hunter.json (no building / portals; defense.hunter = the wave order, emerge points, points)
     defense = prepareDefense(balance.defense, a, obstacles, half, rules, match.difficulty, match.hunter === true);
   }
+  const water = prepareWater(a);
+  const parts = preparePartRules(balance.partMechanics);
+  // [C180 round 2] the ground a mech can walk to from the map's start points (reach.js: a blink never ends in a closed pocket)
+  const starts = [start, ...(a.enemySpawns ?? []), ...(a.teamSpawns ?? []).flat(), ...(a.ffaSpawns ?? []), ...(a.coopSpawns ?? []),
+    ...(spawnZones?.zones ?? []), ...(bunkers ?? []).flatMap((b) => b.bays)];
+  const reach = parts ? buildReach({ half, obstacles, water }, rules.mech.radius, starts) : null;
   return {
     defense,              // block C24: prepared data/defense.json + arena portals / flow field (null outside Defense)
     steelfront,           // [C123] prepared data/steelfront.json + the arena's structures / lanes (steelfrontWorld.js), null outside
@@ -531,6 +576,7 @@ export function buildWorld(balance, a, match, rules) {
     armRaise: prepareArmRaise(balance.armRaise),   // [C13] { holdSeconds, lowerSeconds } (mech.js stepArmRaise)
     meleeSweep: prepareMeleeSweep(balance.meleeSweep),   // [C121] secondary melee hits (weapons.js meleeSpread); null = none
     targetKinds,
+    parts,                // [C180] rules of the new parts' mechanics; null = none
     difficulty,
     arena: {
       id: a.id,
@@ -552,7 +598,8 @@ export function buildWorld(balance, a, match, rules) {
       barriers: barrierWorld.barriers,   // [C68] [{ minX..maxY, team, bunker }] light barriers (raycast.js, mech collision)
       roofs: barrierWorld.roofs,         // [C68] [{ minX..maxY, team }] hangar roof slabs (raycast.js only)
       grounds: barrierWorld.grounds,     // [C68] sunken floors + ramps (barriers.js groundAt / castGround), [] = flat
-      water: prepareWater(a),            // [C106] { shoreRadius, deepRadius, warnWidth, slow } on a "circle" arena, null = square map
+      reach,                             // [C180] walkable ground grid (reach.js reachable), null = no limit
+      water,                             // [C106] { shoreRadius, deepRadius, warnWidth, slow } on a "circle" arena, null = square map
     },
   };
 }

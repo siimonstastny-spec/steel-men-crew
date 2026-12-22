@@ -64,6 +64,7 @@ export class ModelLibrary {
   #teamMaterials = new Map();   // `${source.uuid}|${hex}` -> team material
   #catalog = null;
   #v2 = null;                   // [C62] data/models-v2.json
+  #props = new Map();           // [C181] part id -> scene of its loose model (requestProp)
   #requested = new Set();       // [C62] model keys asked for by requestMech / loadMech
   #disposed = false;
 
@@ -341,6 +342,21 @@ export class ModelLibrary {
     return this.mechTypes.get(typeId)?.create(teamColor) ?? null;
   }
 
+  /** [C181] Starts loading the loose model of a part (data/models-v2.json factions.<f>.props, e.g. one drone of the swarm) */
+  requestProp(partId) {
+    this.#job(`prop:${partId}`, async () => {
+      const v2 = await this.loadV2Data();
+      const fac = Object.values(v2?.factions ?? {}).find((f) => Object.hasOwn(f.props ?? {}, partId));
+      if (!fac) throw new Error('no such prop in the V2 data');
+      const scene = await this.#loadScene((v2.dir ?? '') + fac.props[partId]);
+      if (!this.#disposed) this.#props.set(partId, scene);
+      return scene;
+    });
+  }
+
+  /** [C181] The loaded loose model of a part (shared scene: never change it) or null */
+  getProp(partId) { return this.#props.get(partId) ?? null; }
+
   /**
    * Team version of a source material (shared per source material and colour); a material without the team tag is returned
    * as it is. colour = 0xRRGGBB / '#rrggbb' / THREE.Color.
@@ -368,6 +384,7 @@ export class ModelLibrary {
     this.#teamMaterials.clear();
     this.#jobs.clear();
     this.#scenes.clear();
+    this.#props.clear();
     this.#requested.clear();
     this.mechTypes.clear();
     this.mapModels.clear();

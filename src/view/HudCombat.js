@@ -15,6 +15,7 @@ import { el } from './dom.js';
 import { isArmBroken, PART_STATE_BROKEN } from './armState.js';   // [C60] Defense: broken arm != shot off
 import { AUX_KIND, AUX_SLOTS, AUX_STATUS } from '../sim/auxWeapons.js';   // [C85] torso / legs slot readout
 import { auxReadout, activeReadout } from './cockpit/hudValues.js';
+import { slotWeaponName } from './slotShot.js';   // [C168] name of a torso / legs weapon
 import { AUX_HUD } from '../config.js';
 import { ACT_STATUS } from '../sim/activeAbilities.js';   // [C86] active abilities on the slot rows
 import { ACTIVE_HUD } from '../config.js';   // [C86] active abilities: HUD keys
@@ -23,7 +24,7 @@ import { AIRCRAFT_HUD } from '../config.js';   // [C97] aircraft brackets (src/c
 import { VEHICLE_LOCK } from '../sim/monsterRef.js';   // [C95] a locked vehicle's bracket
 
 // [C85] i18n key parts of the slot readout: AUX_KIND -> arena.aux.kind.<key>, AUX_STATUS -> arena.aux.status.<key>
-const AUX_KIND_KEYS = Object.freeze(['shot', 'missile', 'shell', 'ray', 'area']);
+const AUX_KIND_KEYS = Object.freeze(['shot', 'missile', 'shell', 'ray', 'area', 'drone']);   // [C180] drone
 const AUX_STATUS_KEYS = Object.freeze(['none', 'ready', 'firing', 'cooldown', 'empty', 'busy', 'broken', 'stop', 'arc']);
 const AUX_READY_CLASS = 'smc-aux-ready';   // the row while the slot is ready (arenaStyles.js)
 const AUX_DIM_CLASS = 'smc-aux-dim';       // ... while it is not (opacity AUX_HUD.dimOpacity)
@@ -75,6 +76,7 @@ export class HudCombat {
     this.shieldEl = el('div', 'smc-shield-up', cross, t('arena.hud.shieldUp'));
     this.shieldEl.style.display = 'none';
     this.shieldOn = false;
+    this.shieldInArms = false;   // [C172] level full: the raised arm's own shield row says it (Hud sets this)
     this.partMsg = el('div', 'smc-partmsg', root, '');
     this.arcs = [];
     for (let i = 0; i < cfg.hitDirSlots; i++) {
@@ -243,7 +245,8 @@ export class HudCombat {
         v.el.style.display = shown ? '' : 'none';
         // [C85 fix] the key from the bindings ({key}); without one (touch / unbound) the text without it
         const key = this.auxKeys[k];
-        const weapon = r.weapon ? this.t(`arena.aux.kind.${AUX_KIND_KEYS[r.weapon.behavior]}`)
+        // [C168] the weapon's own name (flak, plasma...), else its kind
+        const weapon = r.weapon ? slotWeaponName(this.t, r.weapon, `arena.aux.kind.${AUX_KIND_KEYS[r.weapon.behavior]}`)
           : ar.ability ? this.t(`arena.act.kind.${ACTIVE_HUD.kindKeys[ar.kind]}`) : '';   // [C86]
         v.name = !shown ? '' : key ? this.t(`arena.aux.slot${k}`, { key, weapon }) : this.t(`arena.aux.slot${k}NoKey`, { weapon });
         v.status = -1;
@@ -355,7 +358,7 @@ export class HudCombat {
 
     this.updateAux(p);   // [C85]
     {   // [C108] raised shield covers (damage.js: from raisedCoverFrom of the raise)
-      const on = p.alive && p.shieldRaise >= this.sim.world.damage.raisedCoverFrom;
+      const on = !this.shieldInArms && p.alive && p.shieldRaise >= this.sim.world.damage.raisedCoverFrom;
       if (on !== this.shieldOn) { this.shieldOn = on; this.shieldEl.style.display = on ? '' : 'none'; }
     }
     // [C85 fix, review defect 5] own howitzer shell in flight: "impact in {s} s" in whole AUX_HUD.impactStep steps

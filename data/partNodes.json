@@ -1,0 +1,131 @@
+{
+  "_comment": "STEEL MEN: Crew [C181] - moving and glowing nodes of the mech parts (anim_*, glow_*, pst_*, socket_*, extras glow_stage of the V2 GLBs) and the view effects that belong to them. Code: src/view/PartNodes.js (nodes), src/anim/partMotion.js (curves, pure), src/view/fx/PartFx.js (world effects). Code knows no part or faction names: everything is here, keyed by part id. Axes, ranges and origins: ../steel-mans/docs/notes/nm1-parts.md. Guide of the fields: docs/notes/c181-part-nodes.md.",
+  "_units": "travel / radius = model units of the V2 file (1 unit = about 0.28 m on a 10 m mech), deg, s, Hz; axis of a node = its own +Y. nodes = RegExp source against the node name (names end with L / R by side). hinge / whip degrees are written for the arm on the model's +x side (Crew armL); the code turns them over for the other arm.",
+  "version": 1,
+  "parts": {
+    "CannonTwin.arm": {
+      "barrels": 2,
+      "motions": [
+        { "type": "slide", "nodes": "^anim_Barrel_1[LR]?$", "drive": "recoil", "barrel": 0, "travel": -0.5, "out": 0.04, "hold": 0, "back": 0.32 },
+        { "type": "slide", "nodes": "^anim_Barrel_2[LR]?$", "drive": "recoil", "barrel": 1, "travel": -0.5, "out": 0.04, "hold": 0, "back": 0.32 }
+      ]
+    },
+    "CannonMagnetic.arm": {
+      "motions": [
+        { "type": "glow", "nodes": "^glow_Coil_", "drive": "charge", "stage": "name", "off": 0.06, "on": 1.35, "lowered": 0.45 }
+      ]
+    },
+    "Command.torso": {
+      "motions": [
+        { "type": "spin", "nodes": "^anim_Dish_", "drive": "always", "degPerSec": 70 },
+        { "type": "glow", "nodes": "^glow_CommandRing", "drive": "pulse", "hz": 0.7, "off": 0.45, "on": 1.6 }
+      ]
+    },
+    "Damper.legs": {
+      "motions": [
+        { "type": "aim", "nodes": "^pst_(.+)_([AB])$" }
+      ]
+    },
+    "FistDrill.arm": {
+      "motions": [
+        { "type": "slide", "nodes": "^(anim_DrillFeed|anim_Drill|socket_Drill_1)[LR]?$", "drive": "strike", "from": 0.72, "hold": 0.12, "back": 0.4, "travel": 1 },
+        { "type": "spin", "nodes": "^anim_Drill$", "drive": "attack", "degPerSec": 1300, "idle": 0, "follow": 5 }
+      ]
+    },
+    "GunRivet.arm": {
+      "motions": [
+        { "type": "slide", "nodes": "^anim_Barrel$", "drive": "recoil", "travel": -0.6, "out": 0.03, "hold": 0, "back": 0.2 },
+        { "type": "slide", "nodes": "^anim_Ram$", "drive": "ram", "travel": -1.1, "period": 0.3 },
+        { "type": "slide", "nodes": "^anim_Rivets$", "drive": "feed", "travel": 0.92, "period": 0.26 }
+      ]
+    },
+    "Harpoon.torso": {
+      "points": { "harpoon": "^socket_Harpoon_1$", "harpoonHead": "^anim_Harpoon$" },
+      "motions": [
+        { "type": "hide", "nodes": "^anim_Harpoon$", "drive": "harpoon" },
+        { "type": "spin", "nodes": "^anim_Winch$", "drive": "harpoon", "degPerSec": 900, "hold": -0.12, "follow": 8 }
+      ]
+    },
+    "Stomp.legs": {
+      "stomp": { "lift": 0.11, "slam": 0.06, "out": 0.05, "hold": 0.18, "back": 1.6, "footUp": 3.2 },
+      "motions": [
+        { "type": "slide", "nodes": "^anim_StompL$", "drive": "stomp", "leg": 0, "travel": 2.7 },
+        { "type": "slide", "nodes": "^anim_StompR$", "drive": "stomp", "leg": 1, "travel": 2.7 }
+      ]
+    },
+    "WhipPlasma.arm": {
+      "points": { "crack": "^socket_Whip_1$" },
+      "crack": { "color": "#c86bff", "radius": 1.1, "seconds": 0.16, "sparks": 10 },
+      "motions": [
+        { "type": "whip", "nodes": "^anim_Whip_\\d+$", "tail": "^socket_Whip_1$",
+          "_poses": "deg per link 1..11: rest (shape of the model), over the head, the wave under way, straight. The last row makes the whip 99.9 % straight (dev/part-nodes-test.js checks it on the GLB); source of the four poses: ../steel-mans/blender/v2/parts/variants/venus/NM1_venus_pose.py",
+          "times": [0, 0.62, 0.8, 0.92, 1],
+          "poses": [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [-6, -22, -28, -30, -30, -26, -20, -10, 8, 26, 26],
+            [-6, -22, -28, -30, -30, -26, -20, -10, 8, 26, 26],
+            [6, -4, -14, -26, -46, -54, -46, -26, 0, 20, 22],
+            [6, -10, -18, -20, -20, -18, -14, -6, 12, 30, 30]
+          ],
+          "stretch": 1.5, "_stretch": "x length at the blow: the simulation's whip reaches farther (data/loadout.json reachRatioMax) than the model's 4 m",
+          "spread": 0.07, "hold": 0.07, "lag": 0.022, "back": 0.6,
+          "ripple": { "deg": 7, "hz": 2.4, "seconds": 1.3 } }
+      ]
+    },
+    "OrbPlasma.arm": {
+      "points": { "orb": "^socket_Orb_1$" },
+      "orb": { "socket": "^socket_Orb_1$", "radius": 1.15, "empty": 0.12, "lowered": 0.45, "color": "#b84dff", "halo": 1.35, "haloOpacity": 0.35 },
+      "motions": [
+        { "type": "hinge", "nodes": "^anim_OrbFinger_", "drive": "recoil", "deg": 20, "out": 0.07, "hold": 0.08, "back": 0.7 }
+      ]
+    },
+    "DroneSwarm.torso": {
+      "prop": "DroneSwarm.torso",
+      "motions": [
+        { "type": "launch", "nodes": "^anim_Drone_", "travel": 6, "out": 0.22, "away": 2, "grow": 0.5 }
+      ]
+    },
+    "Phase.legs": {
+      "motions": [
+        { "type": "spin", "nodes": "^anim_PhaseRing[LR]$", "drive": "blink", "degPerSec": 80, "boost": 1400, "boostSeconds": 0.9 },
+        { "type": "slide", "nodes": "^anim_PhaseRing[LR]$", "drive": "bob", "travel": 0.35, "hz": 0.45 }
+      ]
+    },
+    "BeamMelter.arm": {
+      "motions": [
+        { "type": "glow", "nodes": "", "extras": true, "drive": "ramp", "stage": "extras", "off": 0.12, "on": 1.7, "follow": 9 }
+      ]
+    },
+    "SpearPhoton.arm": {
+      "motions": [
+        { "type": "slide", "nodes": "^(anim_Spike|socket_Spike_1)[LR]?$", "drive": "strike", "from": 0.78, "hold": 0.12, "back": 0.45, "travel": 5 }
+      ]
+    },
+    "Reactor.torso": {
+      "motions": [
+        { "type": "glow", "nodes": "", "extras": true, "drive": "heat", "stage": "extras", "off": 0.08, "on": 1.7, "follow": 6 }
+      ]
+    }
+  },
+  "fx": {
+    "_comment": "World effects drawn in batches by src/view/fx/PartFx.js (counts per graphics level: GRAPHICS.partNodes)",
+    "orb": { "color": "#d9a0ff", "halo": "#7a24d6", "radius": 1.25, "haloScale": 1.5, "growSeconds": 0.35, "startShare": 0.3, "pulse": 0.07, "pulseHz": 3 },
+    "drone": { "prop": "DroneSwarm.torso", "scale": 0.65, "wobbleM": 0.45, "wobbleHz": 1.6, "rampM": 4, "glow": "#b84dff", "glowRadius": 0.35 },
+    "harpoon": { "color": "#4a4541", "linkM": 0.42, "linkWidth": 0.13, "sagShare": 0.05, "returnSagShare": 0.12, "fallbackHeightShare": 0.78 },
+    "stomp": { "ring": "#c8a272", "seconds": 0.5, "dust": "#8d7a63", "puffs": 18, "puffSize": 2.4, "puffSeconds": 1.1, "puffSpeed": 9, "puffRise": 1.6, "sparks": 14 },
+    "blink": { "color": "#b06bff", "radius": 3.4, "seconds": 0.32, "heightShare": 0.5, "streakWidth": 0.55, "streakSeconds": 0.22, "sparks": 12 },
+    "beam": { "_comment": "melter: the beam at full ramp is this much wider and this far on the way to white", "width": 1.9, "white": 0.45 }
+  },
+  "weaponFx": {
+    "_comment": "RTS weapon ids that data/rts/fxModels.json (synced) does not know yet: the same shape as its `weapons`. An id the RTS file has wins.",
+    "twinCannon": { "family": "Shell" },
+    "magneticCannon": { "family": "Rail", "fallbackSize": 1.0 },
+    "rivetGun": { "family": "Tracer" },
+    "plasmaOrb": { "family": "Plasma", "projectile": null },
+    "melterBeam": { "family": "Laser", "beamWidth": 1.2 },
+    "droneSwarm": { "family": "Laser", "projectile": null, "muzzle": null },
+    "drillFist": { "family": "Melee" },
+    "plasmaWhip": { "family": "MeleePlasma" },
+    "photonSpear": { "family": "MeleeEnergy" }
+  }
+}

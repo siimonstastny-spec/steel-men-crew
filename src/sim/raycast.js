@@ -10,8 +10,20 @@ import { partPresent } from './damage.js';
 import { castBarriers, castGround, groundAt } from './barriers.js';   // [C68]
 import { castGrid, castObstacle, gridHit } from './obstacleGrid.js';   // [C138]
 import { spotAt, ball } from './monsterPose.js';                       // [C157] weak spots on the posed body
+import { MONSTER_LOCK, VEHICLE_LOCK } from './monsterRef.js';          // [C180] body references of castSkip
 
 export const createHit = () => ({ t: 1, surface: SURFACE.NONE, index: -1, zone: -1, x: 0, y: 0, z: 0 });
+
+/**
+ * [C180] Bodies the next casts fly through: keys[0 .. n - 1] = references as pierce.js hitRef gives them (a plasma ball never
+ * hits the same body twice). The user sets n right before its cast and back to 0 right after it; 0 = nothing is left out.
+ */
+export const castSkip = { n: 0, keys: null };
+function skipped(ref) {
+  for (let i = 0; i < castSkip.n; i++) if (castSkip.keys[i] === ref) return true;
+  return false;
+}
+const TARGET_REF = -2;   // = pierce.js: practice target i = this - i
 
 /** [C138] hit.index of an overhead model shape (SURFACE.OBSTACLE) = this + its index in world.arena.overheads */
 export const OVERHEAD_HIT_BASE = 30000;
@@ -77,6 +89,7 @@ function testTargets(sim, x0, y0, z0, dx, dy, dz, team, hit) {
   for (let i = 0; i < targets.length; i++) {
     const tg = targets[i];
     if (!tg.alive || tg.team === team) continue;
+    if (castSkip.n > 0 && skipped(TARGET_REF - i)) continue;   // [C180]
     const bound = tg.kind.bound;
     if (segDist2(tg.x, tg.z, x0, z0, dx, dz) > bound * bound) continue;
     const zones = tg.kind.shape.zones;
@@ -105,6 +118,7 @@ function testMechs(sim, x0, y0, z0, dx, dy, dz, team, hit) {
   for (let i = 0; i < mechs.length; i++) {
     const m = mechs[i];
     if (!m.alive || m.team === team) continue;
+    if (castSkip.n > 0 && skipped(i)) continue;   // [C180]
     const def = m.def;
     if (segDist2(m.x, m.z, x0, z0, dx, dz) > def.bound * def.bound) continue;
     const rx = x0 - m.x;
@@ -137,6 +151,7 @@ function testVehicles(sim, x0, y0, z0, dx, dy, dz, team, hit) {
   for (let i = 0; i < list.length; i++) {
     const v = list[i];
     if (!v.alive || v.team === team) continue;
+    if (castSkip.n > 0 && skipped(VEHICLE_LOCK + i)) continue;   // [C180]
     const def = v.def;
     if (segDist2(v.x, v.z, x0, z0, dx, dz) > def.bound * def.bound) continue;
     const ly0 = y0 - v.y;
@@ -235,6 +250,7 @@ function testMonsters(sim, x0, y0, z0, dx, dy, dz, team, hit, ahead) {
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
     if (!m.alive) continue;
+    if (castSkip.n > 0 && skipped(MONSTER_LOCK + m.id)) continue;   // [C180]
     const r = m.radius;
     const type = def.types[m.type];
     const tier = def.tiers[m.tier];

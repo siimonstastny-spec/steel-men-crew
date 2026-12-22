@@ -16,10 +16,16 @@
 // piece(id, modelType); items without variants are shared by every type. kind 'shell' / 'replace' = parts in the coordinates
 // of the torso file (MechModel puts them on the head group as they are); replaces = torso meshes hidden while worn.
 // Low graphics (effectScale < MODEL_QUALITY.noGlowBelowEffectScale): the pieces' materials lose their emission (glow).
+// [C175] Except an item with fx (the burning horns): its glow stays, it is all that is left of the fire on minimal graphics.
+// [C175] piece.fx = the item's effect (null | { type: 'flames' }), piece.fire = [{ name, matrix, scale }]: its fire points
+// (GLB empty nodes fire_L_<n> / fire_R_<n> with extras fireScale, or the placeholder's points), matrix relative to the piece's
+// origin like parts, +Y = the flame direction. MechModel keeps them per worn group, src/view/fx/CosmeticFlames.js draws them.
+// piece.fireUnit = extras fireUnit of a GLB node (the first one in the tree that has it: C174 puts it on the root node) = the
+// flame size unit in the piece's own units, or null (placeholder / no extras: the head unit is used).
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { effectScale } from '../core/Graphics.js';
-import { COSMETICS_ROOT_URL } from '../config/cosmetics.js';   // until config.js re-exports it
+import { COSMETICS_ROOT_URL, COSMETIC_FIRE_MAX_POINTS, COSMETIC_FIRE_NODE } from '../config/cosmetics.js';   // until config.js re-exports it
 import { MODEL_QUALITY, MODEL_TEAM_PAINT } from '../config.js';
 import { cosmeticFit, cosmeticVariant, emptyCosmeticCatalog, getCosmetic } from './catalog.js';
 import { loadCosmeticCatalog } from './data.js';
@@ -102,8 +108,11 @@ export class CosmeticLibrary {
     return this.#failed.has(this.#variantKey(id, modelType) ?? id);
   }
 
-  /** Fit of a slot on a mech model type ({ offset, scale, rotation }; defaults until the catalog is loaded) */
-  fit(modelType, slot) { return cosmeticFit(this.#catalog, modelType, slot); }
+  /**
+   * Fit of a slot on a mech model type ({ offset, scale, rotation }; defaults until the catalog is loaded).
+   * [C175] id = the worn item: its own fit (data item.fit.<type>) wins over the slot's.
+   */
+  fit(modelType, slot, id = null) { return cosmeticFit(this.#catalog, modelType, slot, id); }
 
   /**
    * Loads the piece of an item (GLB, else its placeholder); resolves to the piece or null, never rejects.
@@ -193,8 +202,17 @@ export class CosmeticLibrary {
     const ph = item.placeholder && variant.kind === 'mount' ? buildPlaceholder(item.placeholder) : null;
     if (!ph) return null;
     for (const g of ph.geometries) this.#geometries.add(g);
-    for (const m of ph.materials) this.#materials.add(m);   // MeshStandardMaterial already (nothing to simplify)
-    return { id, slot: item.slot, relative: true, kind: 'mount', replaces: [], modelSet: variant.modelSet, parts: ph.parts };
+    for (const m of ph.materials) this.#materials.add(m);   // MeshStandardMaterial already (nothing to simplify); [C175] glow kept, as below
+    const fire = item.fx ? (ph.fire ?? []).slice(0, COSMETIC_FIRE_MAX_POINTS) : [];   // [C175]
+    return { id, slot: item.slot, relative: true, kind: 'mount', replaces: [], modelSet: variant.modelSet, parts: ph.parts, fx: item.fx ?? null, fire, fireUnit: null };
+  }
+
+  /** [C175] Fire point of a GLB node (empty fire_L_<n> / fire_R_<n>; extras fireScale 0..1, default 1) or null */
+  #firePoint(o) {
+    if (o.isMesh || !COSMETIC_FIRE_NODE.test(o.name)) return null;
+    const s = Number(o.userData?.fireScale);
+    const scale = Number.isFinite(s) ? Math.min(Math.max(s, 0), 1) : 1;
+    return { name: o.name, scale, matrix: new THREE.Matrix4().multiplyMatrices(_inv, o.matrixWorld) };
   }
 
   /** Meshes of a loaded GLB scene with matrices relative to the scene root; geometries / materials registered for dispose */
@@ -202,8 +220,18 @@ export class CosmeticLibrary {
     scene.updateMatrixWorld(true);
     _inv.copy(scene.matrixWorld).invert();
     const parts = [];
+    const fire = [];   // [C175]
+    let fireUnit = null;   // [C175] extras fireUnit of a node (C174: the root node demon_horns; GLTFLoader puts node extras into its userData)
     const swapped = new Map();
     scene.traverse((o) => {
+      if (item.fx && fireUnit === null) {
+        const u = Number(o.userData?.fireUnit);
+        if (Number.isFinite(u) && u > 0) fireUnit = u;
+      }
+      if (item.fx && fire.length < COSMETIC_FIRE_MAX_POINTS) {
+        const point = this.#firePoint(o);
+        if (point) { fire.push(point); return; }
+      }
       if (!o.isMesh || Array.isArray(o.material) || !o.material) return;
       this.#geometries.add(o.geometry);
       let m = swapped.get(o.material);
@@ -212,11 +240,15 @@ export class CosmeticLibrary {
         swapped.set(o.material, m);
         this.#materials.add(m);
         for (const v of Object.values(m)) if (v && v.isTexture) this.#textures.add(v);   // before #noGlow drops the emissive map
-        this.#noGlow(m);
+        if (!item.fx) this.#noGlow(m);   // [C175] an item with fx keeps its glow: on low graphics it burns without flames (coordinator 2026-12-20)
       }
       parts.push({ geometry: o.geometry, material: m, matrix: new THREE.Matrix4().multiplyMatrices(_inv, o.matrixWorld) });
     });
-    return parts.length > 0 ? { id: item.id, slot: item.slot, relative: false, kind: variant.kind, replaces: variant.replaces, modelSet: variant.modelSet, parts } : null;
+    if (item.fx && fire.length === 0 && parts.length > 0) console.info(`[cosmetics] ${item.id}: fx ${item.fx.type} but the model has no fire_* nodes (no flames)`);
+    return parts.length > 0 ? {
+      id: item.id, slot: item.slot, relative: false, kind: variant.kind, replaces: variant.replaces, modelSet: variant.modelSet, parts,
+      fx: item.fx ?? null, fire, fireUnit,   // [C175]
+    } : null;
   }
 
   /** [C63] Low graphics: no emission (the glowing lines / lenses of the skin shells); the material is the library's own */

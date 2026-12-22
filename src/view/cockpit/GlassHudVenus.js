@@ -11,7 +11,7 @@
 // Same canvas / lock box / redraw rules as GlassHud (the base class); no allocation per frame (the orb gradient is
 // created again only when the view width changes).
 
-import { COCKPIT_GLASS_VENUS } from '../../config.js';
+import { COCKPIT_GLASS_VENUS, HUD_ARM_SHIELD } from '../../config.js';
 import { WEAPON_KIND } from '../../sim/world.js';
 import { LOCK } from '../../sim/lock.js';
 import { MONSTER_LOCK } from '../../sim/monsterRef.js';
@@ -124,6 +124,19 @@ export class GlassHudVenus extends GlassHud {
     ctx.fill();
   }
 
+  /** [C172] Shield row's bar: a long pill filled from the left (clipped to its round ends) */
+  shieldBar(x, y, w, h, share, glow) {
+    this.pill(x, y, w, h, this.cfg.off);
+    if (share <= 0) return;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.clip();   // the track's path
+    ctx.globalAlpha = this.cfg.opacity * HUD_ARM_SHIELD.glass.fillAlpha;
+    ctx.fillStyle = glow;
+    ctx.fillRect(x, y, w * share, h);
+    ctx.restore();
+  }
+
   /** Arc stroke with round caps and a dark rim: centre, radius, angles in degrees (canvas: clockwise, y down) */
   arcStroke(x, y, r, a0, a1, color, width) {
     const ctx = this.ctx;
@@ -198,6 +211,7 @@ export class GlassHudVenus extends GlassHud {
       for (let j = 0; j < Wp.pills; j++) {
         this.pill(x - rowW / 2 + j * (Wp.pillW + Wp.pillGap), Wp.y + Wp.pillDy, Wp.pillW, Wp.pillH, j < lit ? on : g.off);
       }
+      this.drawArmShield(i, x, glow);   // [C172]
     }
     ctx.globalAlpha = 1;
   }
@@ -213,10 +227,12 @@ export class GlassHudVenus extends GlassHud {
     const gapDeg = (2 * T.arcDeg) / (T.ticks - 1);
     const shift = ((v.yaw % g.steps) + g.steps) % g.steps / g.steps;
     const base = Math.floor(v.yaw / g.steps);
+    const mid = (T.ticks - 1) / 2;
     for (let i = -1; i < T.ticks; i++) {
       const d = -T.arcDeg + (i + 1 - shift) * gapDeg;
       if (d < -T.arcDeg || d > T.arcDeg) continue;
-      const major = ((base + i + 1) % T.major + T.major) % T.major === 0;
+      // [C164] counted from the middle tick (5 on one side is no multiple of 3): the long ticks were 10 deg off north
+      const major = ((base + i + 1 - mid) % T.major + T.major) % T.major === 0;
       const a = (-90 + d) * DEG, l = major ? T.tickLong : T.tickShort;
       const c = Math.cos(a), sn = Math.sin(a);
       ctx.moveTo(cx + T.R * c, oy + T.R * sn);
@@ -235,6 +251,14 @@ export class GlassHudVenus extends GlassHud {
     ctx.stroke();
     ctx.fillStyle = glow;
     ctx.fill();
+    this.drawCompass(cx, ty, glow, T.R * Math.sin(T.arcDeg * DEG));   // [C164] world directions over the arc
+  }
+
+  /** [C164] Point of the tape's arc at `share` of its half angle (the letters follow the arc, upright) */
+  compassPoint(share, cx, ty) {
+    const T = this.cfg.tape, a = share * T.arcDeg * DEG;
+    this.compassX = cx + T.R * Math.sin(a);
+    this.compassY = ty + T.R * (1 - Math.cos(a));
   }
 
   /**

@@ -188,7 +188,25 @@ export const EV = Object.freeze({
   // [C134] Monster Hunter full repair (src/sim/upgrades.js buyRepair; refused = UPGRADE_DENIED, c = UPGRADE_REPAIR_OP - 1).
   // 110 (not 105): C135 runs at the same time and may take the next numbers
   HUNT_REPAIR: 110,     // a = mech, v = points paid  x, y, z = mech
+  // [C180] new parts (src/sim/partMechanics.js). FIRE of a double-barrelled arm also carries c = its muzzle (0 / 1)
+  STOMP: 111,           // a = mech, c = radius (m), d = mech                              x, y, z = ground under the mech
+  BLINK: 112,           // a = mech, c = feet height (y) at the end, u, v = the end (x, z)   x, y, z = where it left (feet)
+  HARPOON: 113,         // a = mech, b = new phase (HARPOON_PHASE: 1 flight, 2 holds, 3 return, 0 back in the torso),
+                        // c = target kind (HARPOON_TARGET: 0 none, 1 mech, 2 monster, 3 vehicle), d = target mech (-1 = no
+                        // mech), u = monster id / vehicle index (u32 on the wire), v = why it returns (HARPOON_END;
+                        // b = 3 only)                                                       x, y, z = the harpoon's tip
 });
+
+/**
+ * [C180] Look of a projectile (projectile.style, on host and client; the simulation never reads it): 0 = by its kind,
+ * DRONE = one drone of the swarm torso, ORB = the slow plasma ball that flies through enemies.
+ */
+export const PROJ_STYLE = Object.freeze({ NONE: 0, DRONE: 1, ORB: 2 });
+
+/** [C180] mech.harpoon.phase and EV.HARPOON b / c / v */
+export const HARPOON_PHASE = Object.freeze({ IDLE: 0, FLIGHT: 1, HOLD: 2, RETURN: 3 });
+export const HARPOON_TARGET = Object.freeze({ NONE: 0, MECH: 1, MONSTER: 2, VEHICLE: 3 });
+export const HARPOON_END = Object.freeze({ MISS: 0, TIME: 1, DISTANCE: 2, TARGET_LOST: 3, BEARER: 4 });
 
 /**
  * Event flags (ev.f, bit mask). BEAM = the hit came from a laser beam tick (HIT_MECH, SHIELD_HIT, HIT_TARGET arrive

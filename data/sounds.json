@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "Arena sounds (block C5). sounds.<id>: files = variants played in turn (paths under root), or synth = a procedural buffer (src/audio/synth.js). gain 0..1, pitchVar = random +-share of the playback rate, rate = base playback rate, minIntervalMs = rate limit per sound and source mech, maxVoices = how many of this sound may play at once, priority 1..10 (more important sounds take over voices), range = m (not played farther), refDistance = m of full volume (inverse distance model, default src/config/audio.js panner.refDistance 12; 2026-12-14 monster voices 20..40), lowpass = fixed low-pass Hz (dull sound), bus = effects (default) | ui | alerts ([C59] announcer earcons: own volume settings.audio.alerts, not ducked), own = always played at the listener (cockpit). Event names are the keys of EV in src/sim/events.js. [C116] root = own folder of the files (from the project root) instead of the top-level root, random = variants picked at random (never the same twice in a row) instead of in turn, loop = a file played as a seamless loop (a channel of 'loops'), group = a name in 'groups' (a voice cap shared by all its sounds).",
+  "comment": "Arena sounds (block C5). sounds.<id>: files = variants played in turn (paths under root), or synth = a procedural buffer (src/audio/synth.js). gain 0..1, pitchVar = random +-share of the playback rate, rate = base playback rate, minIntervalMs = rate limit per sound and source mech, maxVoices = how many of this sound may play at once, priority 1..10 (more important sounds take over voices), range = m (not played farther), refDistance = m of full volume (inverse distance model, default src/config/audio.js panner.refDistance 12; 2026-12-14 monster voices 20..40), lowpass = fixed low-pass Hz (dull sound), bus = effects (default) | ui | alerts ([C59] announcer earcons: own volume settings.audio.alerts, not ducked), own = always played at the listener (cockpit). Event names are the keys of EV in src/sim/events.js. [C116] root = own folder of the files (from the project root) instead of the top-level root, random = variants picked at random (never the same twice in a row) instead of in turn, loop = a file played as a seamless loop (a channel of 'loops'), loopFade = [C171] s of the file's end mixed into its start when it loads (a recording that is no ready-made loop; it gets that much shorter), group = a name in 'groups' (a voice cap shared by all its sounds).",
   "root": "sounds/rts/sfx/",
 
   "groups": {
@@ -9,8 +9,9 @@
   },
 
   "loops": {
-    "comment": "[C116] Loop channel -> sound id. laser = the beam hum while a laser arm's trigger is held. Back to the old procedural hum: \"laser\": \"loop.laser.synth\" (one line).",
-    "laser": "loop.laser"
+    "comment": "[C116] Loop channel -> sound id. laser = the beam hum while a laser arm's trigger is held. Back to the old procedural hum: \"laser\": \"loop.laser.synth\" (one line). [C171] jetpack = the jets of a flying jetpack mech, own and the nearest others (src/audio/JetLoops.js; level and pitch by flight phase: src/config/activeAbilities.js ACTIVE_SOUND.jet).",
+    "laser": "loop.laser",
+    "jetpack": "loop.jetpack"
   },
 
   "sounds": {
@@ -76,6 +77,7 @@
     "loop.lock.on":        { "synth": { "kind": "tone", "loop": true, "period": 0.5, "freq": 1800, "tremoloHz": 8, "tremoloDepth": 0.25 }, "gain": 0.4 },
     "loop.servo":          { "synth": { "kind": "whine", "loop": true, "period": 1, "freqs": [140, 280, 421], "amps": [1, 0.55, 0.25], "noise": 0.18 }, "gain": 0.22 },
     "loop.laser":          { "root": "sounds/crew/sfx/laser/", "files": ["laser_2_loop.wav"], "loop": true, "gain": 0.45 },
+    "loop.jetpack":        { "files": ["jumpJet_0.ogg"], "loop": true, "loopFade": 0.3, "gain": 0.9, "range": 250, "refDistance": 25 },
     "loop.laser.synth":    { "synth":{ "kind": "whine", "loop": true, "period": 1, "freqs": [110, 220, 331], "amps": [1, 0.7, 0.3], "noise": 0.05 }, "gain": 0.4 },
 
     "ui.click":   { "files": ["uiClick_0.ogg"], "gain": 0.8, "minIntervalMs": 40, "maxVoices": 3, "priority": 5, "own": true, "bus": "ui" },
@@ -89,7 +91,7 @@
     "build.place":         { "files": ["buildPlace_0.ogg", "buildPlace_1.ogg"], "gain": 0.7, "pitchVar": 0.05, "minIntervalMs": 150, "maxVoices": 2, "priority": 6, "range": 200 },
     "build.done":          { "files": ["orderAck_0.ogg"], "gain": 0.7, "rate": 0.8, "minIntervalMs": 200, "maxVoices": 2, "priority": 6, "range": 200 },
     "turret.gun":          { "files": ["shotGatling.mp3"], "gain": 0.35, "rate": 1.15, "pitchVar": 0.05, "minIntervalMs": 140, "maxVoices": 3, "priority": 4, "range": 260 },
-    "structure.destroyed": { "files": ["explosionSmall_0.mp3", "explosionSmall_1.mp3", "explosionSmall_2.mp3", "explosionSmall_3.mp3", "explosionSmall_4.mp3", "explosionSmall_5.mp3", "explosionSmall_6.mp3", "explosionSmall_7.mp3", "explosionSmall_8.mp3", "explosionSmall_9.mp3"], "random": true, "gain": 0.43, "rate": 0.85, "pitchVar": 0.04, "minIntervalMs": 200, "maxVoices": 2, "priority": 7, "range": 400 },
+    "structure.destroyed": { "files": ["explosionBuilding_0.mp3", "explosionBuilding_1.mp3", "explosionBuilding_2.mp3"], "random": true, "gain": 0.57, "pitchVar": 0.04, "minIntervalMs": 200, "maxVoices": 2, "priority": 7, "range": 400 },
     "crystal.pick":        { "files": ["earconSignal_0.ogg"], "gain": 0.55, "rate": 1.6, "minIntervalMs": 60, "maxVoices": 2, "priority": 6, "own": true },
 
     "boot.reactor":      { "synth": { "kind": "sweep", "dur": 1.4, "from": 70, "to": 230, "amp": 0.9, "harmonic": 0.35 }, "gain": 0.5, "minIntervalMs": 600, "maxVoices": 1, "priority": 8, "own": true },
@@ -105,6 +107,13 @@
     "shot.flame":      { "files": ["shotFlame.mp3"], "gain": 0.55, "pitchVar": 0.05, "minIntervalMs": 260, "maxVoices": 2, "priority": 5, "range": 200 },
     "shot.railgun":    { "files": ["shotRailgun.mp3"], "gain": 0.8, "pitchVar": 0.03, "minIntervalMs": 200, "maxVoices": 2, "priority": 7, "range": 500 },
     "shot.artillery":  { "files": ["shotArtillery.mp3"], "gain": 0.85, "pitchVar": 0.03, "minIntervalMs": 150, "maxVoices": 3, "priority": 6, "range": 450 },
+
+    "stomp":           { "files": ["meleeCrush_0.ogg", "meleeCrush_1.ogg", "meleeCrush_2.ogg"], "random": true, "gain": 1.0, "rate": 0.6, "pitchVar": 0.05, "minIntervalMs": 700, "maxVoices": 2, "priority": 7, "range": 250 },
+    "blink":           { "files": ["shotLaser_2.ogg", "shotLaser_3.ogg"], "random": true, "gain": 1.0, "rate": 0.7, "pitchVar": 0.04, "minIntervalMs": 300, "maxVoices": 2, "priority": 6, "range": 220 },
+    "harpoon.shot":    { "files": ["shotCannon_0.mp3", "shotCannon_1.mp3", "shotCannon_2.mp3"], "random": true, "gain": 0.36, "rate": 1.4, "pitchVar": 0.03, "minIntervalMs": 300, "maxVoices": 2, "priority": 6, "range": 300 },
+    "harpoon.hit":     { "files": ["impactMetal_0.ogg", "impactMetal_3.ogg"], "random": true, "gain": 1.0, "rate": 0.7, "pitchVar": 0.05, "minIntervalMs": 300, "maxVoices": 2, "priority": 7, "range": 220 },
+    "melee.drill":     { "files": ["meleeCrush_7.mp3", "meleeCrush_8.mp3", "meleeCrush_9.mp3", "meleeCrush_10.mp3", "meleeCrush_11.mp3"], "random": true, "gain": 0.45, "rate": 1.25, "pitchVar": 0.05, "minIntervalMs": 200, "maxVoices": 2, "priority": 6, "range": 160 },
+    "shot.drone":      { "files": ["shotRocket_0.mp3", "shotRocket_1.mp3", "shotRocket_2.mp3", "shotRocket_3.mp3", "shotRocket_4.mp3"], "random": true, "gain": 0.25, "rate": 1.6, "pitchVar": 0.06, "minIntervalMs": 110, "maxVoices": 3, "priority": 5, "range": 250 },
 
     "alert.earcon.critical": { "synth": { "kind": "beeps", "period": 1.05, "beeps": [{ "freq": 620, "dur": 0.22, "harmonic": 0.6 }, { "freq": 828, "dur": 0.22, "at": 0.24, "harmonic": 0.6 }, { "freq": 620, "dur": 0.22, "at": 0.48, "harmonic": 0.6 }, { "freq": 828, "dur": 0.3, "at": 0.72, "harmonic": 0.6 }] }, "gain": 0.4, "minIntervalMs": 300, "maxVoices": 1, "priority": 10, "own": true, "bus": "alerts" },
     "alert.earcon.warning":  { "synth": { "kind": "beeps", "period": 0.55, "beeps": [{ "freq": 740, "dur": 0.16, "harmonic": 0.3 }, { "freq": 554, "dur": 0.3, "at": 0.2, "harmonic": 0.3 }] }, "gain": 0.45, "minIntervalMs": 300, "maxVoices": 1, "priority": 10, "own": true, "bus": "alerts" },
@@ -123,6 +132,8 @@
                 "x_MissileSwarm_torso": "shot.missile", "x_MissileSwarm_legs": "shot.missile", "x_Flak_torso": "shot.autocannon",
                 "x_CannonsPlasma_torso": "shot.plasma", "x_CannonsPlasma_legs": "shot.plasma",
                 "x_GunsLaser_torso": "shot.laser", "x_Laser_legs": "shot.laser.light", "x_EMP_torso": "shot.pulse",
+                "w_CannonMagnetic": "shot.railgun", "w_OrbPlasma": "shot.plasma", "w_FistDrill": "melee.drill",
+                "x_DroneSwarm_torso": "shot.drone", "x_Stomp_legs": "stomp",
                 "auxBotHowitzer": "shot.artillery", "auxBotShoulderMissile": "shot.missile", "auxBotEmp": "shot.pulse",
                 "auxBotCannonsPlasmaLegs": "shot.plasma",
                 "tankCannon": "shot.cannon", "heavyCannon": "shot.cannon", "roofGun": "shot.autocannon", "jetCannon": "shot.autocannon",
@@ -133,6 +144,7 @@
                 "mediumLaser": "shot.laser", "lightningGun": "shot.laser", "heavyLaser": "shot.laser.heavy" },
     "_commentVehicles": "Tanks, trucks and aircraft (VEHICLE_FIRE / AIRCRAFT_BOMB: sim.vehicles.list[a].def.weapons[b], ids of data/balance.json vehicles / aircraft = the RTS ids) use byId / byType too; same split as data/sounds.json weapons in the RTS.",
     "_commentAux": "[C85] Torso / legs slot weapons (AUX_FIRE: sim.mechs[b].def.aux[a]) use byId / byType like the arms: x_<RTS set>_<section> = the workshop slot weapons (src/loadout/catalog.js), auxBot* = the bots' copies (data/balance.json auxWeapons.bots). empBlast = the sound of an EMP_BLAST.",
+    "_commentParts": "[C182] The parts of C179: CannonTwin (cannon), GunRivet (autocannon), BeamMelter (laser: LASER_ON / OFF + the hum), WhipPlasma and SpearPhoton (melee swing) sound by their type. x_Stomp_legs must stay the same id as the sound of EV.STOMP (ArenaAudio PART_SOUNDS.stomp): only a network client's predicted AUX_FIRE uses it, and the shared rate limit (sounds.stomp minIntervalMs, longer than a round trip, shorter than its cooldown) keeps the host's EV.STOMP from playing it twice.",
     "empBlast": "explosion.small",
     "byType": { "rapid": "shot.autocannon", "projectile": "shot.cannon", "enemy": "shot.turret",
                 "missile": "shot.missile", "homing": "shot.missile", "laser": "shot.laser", "beam": "shot.laser",

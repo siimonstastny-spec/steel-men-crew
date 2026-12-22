@@ -4,6 +4,16 @@
 
   "baseMech": "standard",
 
+  "rtsParts": {
+    "_comment": "[C179] enable = RTS parts ('<Set>.<section>') the Crew offers although data/rts/stats.json keeps them off (buildable false, pendingModel: their models are not in the RTS yet; user 2026-12-20: 'díly ale přeber a zapoj je do hry'). The RTS frame parts (Chassis) stay out: not listed. An unknown id = a catalog warning. The list also marks these parts as ADDED LATER for the weapon bridge (weaponScale.bridge, src/loadout/catalog.js fitAddedArms): the DPS level and the tier guard of the older arms are counted without them, so no older weapon changes. Keep the ids here also after the RTS sets buildable true, else every arm weapon shifts. Each part also needs: a file in data/models-v2.json, a level in data/progression.json levelUnlocks.",
+    "enable": [
+      "CannonTwin.arm", "CannonMagnetic.arm", "Command.torso", "Damper.legs",
+      "FistDrill.arm", "GunRivet.arm", "Harpoon.torso", "Stomp.legs",
+      "WhipPlasma.arm", "OrbPlasma.arm", "DroneSwarm.torso", "Phase.legs",
+      "BeamMelter.arm", "SpearPhoton.arm", "Reactor.torso", "Cooling.legs"
+    ]
+  },
+
   "start": {
     "_comment": "State of a new pilot (block C14: the start kit depends on the pilot's faction). credits: every pilot. owned: the parts every faction gets (they stay owned even when saved data lost them). byFaction.<race>: the two T1 weapon arms of the faction (melee + ranged), owned and mounted into the arm slots of armSlots. loadout: legs and torso of every start loadout; as a whole = the start loadout of the default faction (also read by dev/net-test.js). faction: the default faction (repair of broken data, migration of an old profile). Owned parts can be mounted whatever their level; [C90] the pilot level (data/progression.json levelUnlocks) only gates buying - every part outside this start kit has a level there.",
     "credits": 500,
@@ -72,12 +82,14 @@
   "weaponMapping": {
     "_comment": "RTS weapon -> Crew weapon type: the first matching rule wins. Conditions (all given must hold): class, shapes (projectileShape in the list), minBurst, maxBurst, minRange (RTS range), energyDominant (energy damage > physical), noShape. Fallback type when nothing matches.",
     "_commentSniper": "[C149] user 2026-12-17: 'sniper by mel strilet silne jednotlive rany ... sniperka, co strili laser misto naboju'. A ranged (not artillery, not melee) RTS weapon with range >= minRange and a single shot (burst <= maxBurst) is a sniper whatever its damage kind or projectile shape (RTS SniperLaser 160, SniperPlasma 170; the next longest ranged arms are RocketHeavy 100 = missiles, CannonTank 85; the artillery Howitzer 200 has class artillery). Placed before the shape rules, so the plasma sniper's orb is a sniper shot too. A rule by RTS numbers, not by part name: a new long-range single-shot RTS arm becomes a sniper by itself.",
+    "_commentRivets": "[C179] A burst of 3+ solid shells (shape shell, no splash) is a rapid-fire gun: RTS GunRivet (3 rivets). noSplash (new condition, splashRadius 0) keeps the explosive bursts as they are: Bomber (6 shells) and the Flak torso (4) stay cannon; CannonTwin (2 shells with splash) is a cannon, CannonMagnetic (range 150, one shot) a sniper by the rule above.",
     "rules": [
       { "class": "melee", "type": "fist" },
       { "shapes": ["missile"], "type": "missiles" },
       { "class": "ranged", "minRange": 120, "maxBurst": 1, "type": "sniper" },
       { "minBurst": 8, "type": "autocannon" },
       { "shapes": ["bolt"], "type": "autocannon" },
+      { "shapes": ["shell"], "minBurst": 3, "noSplash": true, "type": "autocannon" },
       { "shapes": ["shell", "orb"], "type": "cannon" },
       { "class": "artillery", "type": "cannon" },
       { "energyDominant": true, "type": "laser" }
@@ -124,7 +136,17 @@
     "_referencesSniper": "[C149] references = range only. The laser keeps SniperLaser as its range reference although SniperLaser is a sniper now: the laser balance range 240 was calibrated on it, so the remaining laser arm (RifleArc, range 60) keeps its derived range (147 m). sniper: SniperLaser (balance sniper range 800 = SniperLaser; SniperPlasma 170 -> 825).",
     "damageField": { "autocannon": "damage", "cannon": "damage", "missiles": "damage", "fist": "damage", "laser": "dps", "sniper": "damage" },
     "heatField": { "autocannon": "heatPerShot", "cannon": "heatPerShot", "missiles": "heatPerShot", "fist": "heatPerShot", "laser": "heatPerSec", "sniper": "heatPerShot" },
-    "rangeFields": ["range", "optimalRange"]
+    "rangeFields": ["range", "optimalRange"],
+    "mechanics": {
+      "_comment": "[C180] Special mechanics of the arms of rtsParts.enable (src/loadout/catalog.js armMechanics; older arms never read this). The bridge counts a mechanic as plain damage, armMechanics takes that part out again (mechanicShare = RTS efficiency with / without it: melter beam 1.6, plasma orb 1.2, photon spear 1.175, drill fist 1.15, rivet gun 1.12). armorPoints = RTS armour points of the armour term 1 (= rules.armorScale). reachRatioMax = longest reach of a melee arm x the 7 m of a fist (RTS range / the reference Hammer 12: whip 20 -> 1.67 = 11.7 m, spear 18 -> 1.5 = 10.5 m; plus the mech radius 3.2). thrustRadius = m beside the line of the spear in which a body behind is still hit. Orb: speed x speedScale, way = pierce.length x rangeScale (as the slot weapons), passRadius = m around its centre, the bots fire it from passOptimalShare x its way.",
+      "armorPoints": 100,
+      "reachRatioMax": 1.7,
+      "thrustRadius": 1,
+      "speedScale": 1.5,
+      "rangeScale": 1.5,
+      "passRadius": 1.6,
+      "passOptimalShare": 0.5
+    }
   },
 
   "auxWeapons": {
@@ -137,8 +159,11 @@
     "spreadPerMissDeg": 10,
     "splashScale": 1,
     "stunEffect": "stun",
+    "_commentC180": "[C180] knockbackScale = m of a throw per RTS knockback force, only for a blow round the mech (selfCentered: Stomp legs, 10 -> 6 m). Behaviour drone = a weapon with multiTarget (DroneSwarm torso): homing drones, each on its own enemy.",
+    "knockbackScale": 0.6,
     "fallbackType": "projectile",
     "behaviors": [
+      { "multiTarget": true, "behavior": "drone" },
       { "class": "area", "behavior": "area" },
       { "class": "artillery", "behavior": "shell" },
       { "shapes": ["missile"], "behavior": "missile" },
@@ -169,6 +194,7 @@
     "power": { "shieldWeight": 1, "areaShieldWeight": 0.5 },
     "active": {
       "_comment": "[C86] Active abilities (src/sim/activeAbilities.js) in Crew units (catalog.js activeUnits): like the slot weapons (auxWeapons rangeScale / speedScale / damageScale 1.5) flight range, charge range and detection radius x rangeScale, flight speed x speedScale, charge hitDamage x damageScale, flight / hop height x heightScale; the hop is a short leap of a fast walker, not a 63 m jump: its range x hopRangeScale ★ 0.5. Cloak (seconds) unchanged. Copies of the converted records: data/balance.json activeAbilities.bots.sets (re-derive when these change).",
+      "_commentC179": "[C179] The same scales for the new part abilities: harpoon range + breakRange x rangeScale, pullSpeed x speedScale, damagePerSecond x damageScale; blink range and commandAura radius x rangeScale; stability, reactor, cooling: seconds and shares, unchanged. [C180] The simulation runs them (docs/notes/c180-new-part-mechanics.md), rules in data/balance.json partMechanics.",
       "rangeScale": 1.5,
       "speedScale": 1.5,
       "heightScale": 1,

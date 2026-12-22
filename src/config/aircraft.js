@@ -11,8 +11,9 @@ export const AIRCRAFT_VIEW = Object.freeze({
   fallbackColor: 0x6d7378,      // box while the model loads / when it failed
   neutralColor: 0xb8b2a0,       // team paint of a team without a colour (neutral bands)
   wreckColor: 0x26221f,
-  maxBankDeg: 50,               // roll at the full turn rate (simulation v.bank: -1..1)
-  maxPitchDeg: 25,              // nose up / down from the climb rate
+  // [C165] the planned arcs use balance.aircraft.rules.turnShare (0.65) of the turn rate: 45 deg of bank in them, 63 at most
+  maxBankDeg: 70,               // roll at the full turn rate (simulation v.bank: -1..1)
+  maxPitchDeg: 20,              // nose up / down at the full climb rate (the real path angle is 14-23 deg)
   wreckSpinDeg: 220,            // deg/s roll of a falling wreck
   // engine glow: one additive sprite per engine socket (balance aircraft.bodies.<family>.engines), size m; off when the
   // graphics' effect density is below engineMinScale (Graphics.effectScale)

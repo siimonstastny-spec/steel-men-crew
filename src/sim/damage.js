@@ -36,6 +36,7 @@ import { resetLock } from './lock.js';
 import { groundAt } from './barriers.js';   // [C68] sunken bunker floor / ramps
 import { sideIgnoresHit } from './sides.js';   // [C92] campaign sides
 import { noteMechHit } from './steelfrontAssist.js';   // [C148] Steelfront assists (leaf module)
+import { mechArmor } from './armorMods.js';   // [C180] armour ignored by the drill fist / shot off by rivets (leaf module)
 import { armShieldScale, raisedAbsorbOf, raisedCoversLegs } from './steelfrontGrowth.js';   // [C145] Steelfront: giant arm shields, growth
 
 /** Recomputes the leg-dependent mobility (speed share) and leg turn share of a mech */
@@ -358,6 +359,8 @@ export function damageMech(sim, mech, partIndex, amount, shooter, sx, sz, hx, hy
     if (def.parts[pi].role === 'leg') dmg *= sim.world.damage.destroyedLegTransfer;
     pi = def.corePart;
   }
+  const armor = mechArmor(sim, mech, pi);   // [C180] drill fist / rivets: armour ignored or shot off (1 = as before)
+  if (armor !== 1) dmg *= armor;
   if (mech.minCoreShare > 0 && pi === def.corePart) {   // [C92] training: the core keeps its floor (0 in every other mode)
     const room = mech.partHp[pi] - def.parts[pi].hp * mech.minCoreShare;
     if (dmg > room) dmg = room;

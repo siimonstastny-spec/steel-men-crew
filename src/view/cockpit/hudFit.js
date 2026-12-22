@@ -21,7 +21,7 @@
 
 import {
   ARENA_HUD, HUD_SCALE, COCKPIT_GLASS, COCKPIT_GLASS_VENUS, COCKPIT_GLASS_MERCURY, COCKPIT_GLASS_MARS, COCKPIT_LAYOUTS,
-  COCKPIT_DATA, COCKPIT_MASK, COCKPIT_RINGS, AUX_HUD,
+  COCKPIT_DATA, COCKPIT_MASK, COCKPIT_RINGS, AUX_HUD, HUD_COMPASS, HUD_ARM_SHIELD, CAMPAIGN_RADIO,
 } from '../../config.js';
 import { energyIconPos, ENERGY_ICON_COUNT } from './energyIcons.js';   // [C81] corner icons in the left side box
 
@@ -66,7 +66,9 @@ export function createHudFitInput() {
     mirror: false,                       // left-handed: stats panel top right
     statRows: 4,                         // stats panel rows besides the armour row
     defense: false,                      // Defense panel shown
+    tapeDy: 0,                           // [C164 fix] campaign: GlassHud.tapeDy off the mission panel (units; Hud sets it)
     armChars: 0,                         // [C70] glyphs of the longest arm label on the glass (Hud sets it; 0 = labelHalf only)
+    armShield: false,                    // [C172] an arm readout has the shield durability row (Hud sets it)
     auxRows: 0,                          // [C85 QA fix] torso / legs slot rows under the crosshair (Hud sets it; 0 = none)
     insetT: 0, insetR: 0, insetB: 0, insetL: 0,   // [C46 QA] safe-area insets (CSS px; Hud measures them on resize)
   };
@@ -81,7 +83,7 @@ export function createHudFit() {
     tl: { compact: false, scale: 1, dx: 0, ok: true },   // stats panel: form, scale, shift from its edge (px)
     def: { scale: 1, dx: 0, top: 0, ok: true },          // Defense panel: scale, centre offset from the view centre, top below the edge (px)
     glass: [{ sc: 1, dx: 0, dy: 0, ok: true }, { sc: 1, dx: 0, dy: 0, ok: true }],   // left / right side (units)
-    tapeDy: 0,                           // the model's tape shift under the Defense panel (units)
+    tapeDy: 0,                           // the model's tape shift under the Defense panel / off the mission panel (units)
     armDy: 0,                            // [C46 QA] glass arm readouts raised over the control targets (units, <= 0)
     auxTop: 0,                           // [C85 QA fix] top of the slot rows below the crosshair point (CSS px, < 0 = above)
     k: 1,                               // CSS px per drawing unit
@@ -323,28 +325,53 @@ function energyIconsBox(G, kind, ex, f, out) {
   }
 }
 
-/** Heading tape box of a glass variant at scale 1 around (centre, tape.y): half width, top, bottom (units) */
-export function glassTapeBox(G, out) {
-  const T = G.tape;
+/** [C164] Far edge of the world direction letters from the tape line (units, above or under it) at text factor f */
+function compassReach(T, f) {
+  return T.compass.gap + HUD_COMPASS.capShare * T.compass.size * f;
+}
+
+/**
+ * Heading tape box of a glass variant at scale 1 around (centre, tape.y): half width, top, bottom (units), [C164] with
+ * the letters of the world directions; f = text factor (glassTextScale / scale: the letters grow)
+ */
+export function glassTapeBox(G, out, f = 1) {
+  const T = G.tape, letters = compassReach(T, f);
   if (G === COCKPIT_GLASS_VENUS) {
     const span = ((T.arcDeg * T.ticks) / (T.ticks - 1)) * DEG;
     out.half = T.R * Math.sin(span) + T.markerS;
-    out.y0 = T.y - G.rim;
+    out.y0 = T.y - letters - G.rim;
     out.y1 = T.y + T.R * (1 - Math.cos(span)) + T.markerDy + T.markerS + G.rim;
   } else if (G === COCKPIT_GLASS_MERCURY) {
     out.half = T.halfC + T.chamfer;
     out.y0 = T.y - T.headingDy - T.headingSize;
-    out.y1 = T.y + T.markerDy + T.markerS + G.rim;
+    out.y1 = T.y + Math.max(T.markerDy + T.markerS, letters) + G.rim;
   } else if (G === COCKPIT_GLASS_MARS) {
     out.half = T.halfC + T.markerW / 2;
     out.y0 = T.y - G.rim;
-    out.y1 = T.y + T.markerDy + T.markerH + G.rim;
+    out.y1 = T.y + Math.max(T.majorH, letters) + G.rim;
   } else {
     out.half = T.halfC + T.markerW;
-    out.y0 = T.y - G.rim;
+    out.y0 = T.y - letters - G.rim;
     out.y1 = T.markerY + G.rim;
   }
   return out;
+}
+
+const SHB = { half: 0, y0: 0, y1: 0 };   // glassTapeShift scratch
+
+/**
+ * [C164 fix] Shift (units, + = down) of the heading tape drawn at HUD size hs (text factor f) off a centred DOM panel
+ * that takes the band y0 .. y1 (units): 0 when the tape is clear of it; else the shorter move - up over the panel
+ * (fit.gap apart; only while tape.avoidGap over the line still fits in the view) or down under it (avoidGap below).
+ * A phone keeps the tape over the campaign panel, a desktop view puts it under; under the Defense panel (top edge) always.
+ */
+export function glassTapeShift(G, hs, f, y0, y1) {
+  const T = G.tape;
+  glassTapeBox(G, SHB, f);
+  const down = y1 + T.avoidGap - T.y;
+  const up = T.y + (SHB.y1 - T.y) * hs + G.fit.gap - y0;   // > 0 = the tape reaches this far into the panel from above
+  if (down <= 0 || up <= 0) return 0;
+  return up < down && T.y - T.avoidGap - up >= G.fit.edge ? -up : down;
 }
 
 /** [C70] Half width (units) of an arm label of `chars` glyphs + the ammo count at text factor f (0 chars = 0) */
@@ -354,9 +381,10 @@ export function glassArmLabelHalf(G, chars, f = 1) {
 
 /**
  * Arm readout box of a glass variant at scale 1 around (its x, weapons.y): half width, top, bottom (units);
- * [C46 QA] f = text factor (the label grows)
+ * [C46 QA] f = text factor (the label grows); [C172] shield = with the arm shield's row under the readout (both arms get
+ * the same box: they are raised together)
  */
-export function glassArmBox(G, out, f = 1, armChars = 0) {
+export function glassArmBox(G, out, f = 1, armChars = 0, shield = false) {
   // [C70] the label is the arm part's name (up to armChars glyphs + the ammo count), not ~6 glyphs
   const Wp = G.weapons, L = Math.max(G.fit.labelHalf * f, glassArmLabelHalf(G, armChars, f));
   out.y0 = Wp.y - G.fontSize * f;
@@ -376,7 +404,19 @@ export function glassArmBox(G, out, f = 1, armChars = 0) {
     out.half = Math.max(Wp.barW / 2, L);
     out.y1 = Wp.y + Wp.barGap + Wp.barH;
   }
+  if (shield) {   // [C172] (GlassHud.drawArmShield)
+    const A = HUD_ARM_SHIELD.glass;
+    out.half = Math.max(out.half, (A.w * f) / 2);
+    out.y1 = Math.max(out.y1, Wp.y + Wp.shieldDy + A.h * f);
+  }
   return out;
+}
+
+/** [C172] Reach (CSS px) of the crosshair group below the crosshair: hit arcs, arm status boxes (+ the shield row) */
+function crossDown(o, s, t) {
+  const F = ARENA_HUD.fit;
+  const arm = F.crossArmHeightPx + (o.armShield && o.level === 'full' ? F.crossArmShieldPx : 0);
+  return Math.max(F.crossReachYPx * s, F.crossArmTopPx * s + arm * t);
 }
 
 /**
@@ -410,7 +450,8 @@ export function fitHud(o, out) {
   const reach = glassOn ? F.crossReachGlassPx * s : F.crossArmInsetPx * s + F.crossArmWidthPx * t;
   const reachY = Math.max(F.crossReachYPx * s, F.crossArmTopPx * s + F.crossArmHeightPx * t,
     ARENA_HUD.lockLabelAbovePx * s + F.lockLabelHeightPx * t);
-  setBox(B.cross, w / 2 - reach, h / 2 - reachY, w / 2 + reach, h / 2 + reachY);
+  // [C172] the shield row reaches lower only (nothing above the crosshair moves for it)
+  setBox(B.cross, w / 2 - reach, h / 2 - reachY, w / 2 + reach, h / 2 + Math.max(reachY, crossDown(o, s, t)));
   // [C85 QA fix] torso / legs slot rows under the crosshair group (the energy triangle is not known yet: Hud places them
   // again with it, fitAuxBox)
   fitAuxBox(o, out, null);
@@ -442,12 +483,13 @@ export function fitHud(o, out) {
   out.tapeDy = 0;
   if (glassOn) {
     const hs = o.hudScale, W = w / k, cx = W / 2;
-    glassTapeBox(G, TB);
+    glassTapeBox(G, TB, glassTextScale(G, hs, k) / hs);
     if (o.defense) out.tapeDy = Math.max(0, B.def.y1 / k + G.tape.avoidGap - G.tape.y);
+    else out.tapeDy = o.tapeDy;   // [C164 fix] campaign: the shift the glass measured (0 elsewhere)
     const ty = G.tape.y + out.tapeDy;
     setBox(B.tape, (cx - TB.half * hs) * k, (ty + (TB.y0 - G.tape.y) * hs) * k, (cx + TB.half * hs) * k,
       (ty + (TB.y1 - G.tape.y) * hs) * k);
-    glassArmBox(G, TB, glassTextScale(G, hs, k) / hs, o.armChars);
+    glassArmBox(G, TB, glassTextScale(G, hs, k) / hs, o.armChars, o.armShield);
     const Wp = G.weapons;
     for (let i = 0; i < 2; i++) {
       const x = cx + (i === 0 ? -1 : 1) * W * Wp.dxW;
@@ -502,7 +544,7 @@ export function fitAuxBox(o, out, tri) {
   const F = ARENA_HUD.fit, A = AUX_HUD, w = o.w, h = o.h, s = out.s, t = out.t, gap = F.gapPx;
   const half = (A.widthPx * t) / 2, rows = o.auxRows * A.rowPx * t;
   const x0 = w / 2 - half, x1 = w / 2 + half;
-  let top = Math.max(F.crossReachYPx * s, F.crossArmTopPx * s + F.crossArmHeightPx * t) + gap;
+  let top = crossDown(o, s, t) + gap;
   if (tri && tri.on && tri.w > 0 && tri.h > 0) {
     const m = A.triMarginShare * Math.max(tri.w, tri.h);
     const y0 = h / 2 + top;
@@ -512,6 +554,126 @@ export function fitAuxBox(o, out, tri) {
   }
   out.auxTop = top;
   setBox(B, x0, h / 2 + top, x1, h / 2 + top + rows);
+}
+
+// [C172 radio] what the campaign radio must never cover, and what it keeps clear of when a place allows it
+const RADIO_MUST = ['cross', 'aux', 'armL', 'armR', 'pause', 'centerBtn', 'ringL', 'ringR'];
+const RADIO_SOFT = ['glassL', 'glassR', 'tape', 'tl', 'centre', 'def', 'earL', 'earR'];
+const RADIO_ALL = [...RADIO_MUST, ...RADIO_SOFT];
+const RADIO_READOUTS = 4;          // RADIO_MUST[0..3] = the readouts: no place clear = they weigh this much more ...
+const RADIO_READOUT_WEIGHT = 100;  // ... than the touch targets (the window lets touches through, it only hides them)
+
+/** [C172 radio] Result of fitRadio / placeRadio (one per caller) */
+export function createRadioPlace() {
+  return { left: 0, top: 0, width: 0, height: 0, ok: false, cost: 0 };
+}
+
+/**
+ * [C172 radio] Place (CSS px) of the campaign radio window wPx x hPx in the HUD laid out by fitHud (o, out after fitHud /
+ * fitAuxBox). Columns: centred, then against the left / right view edge. Tops: the place at CAMPAIGN_RADIO.bottomShare,
+ * the bottom edge, just under / over each box in the column; always under the view centre and above the bottom edge (safe
+ * area). Picks the clear place (gapPx from RADIO_ALL, else from RADIO_MUST only) nearest to the bottomShare place, a
+ * centred one before one at an edge; none clear = the place covering the least of RADIO_MUST (sum of the shares of each
+ * box it covers, readouts x RADIO_READOUT_WEIGHT: a touch target before a readout, in cost). res = createRadioPlace():
+ * left, top, ok, cost. No allocation.
+ */
+export function fitRadio(o, out, wPx, hPx, res, R = CAMPAIGN_RADIO) {
+  const B = out.boxes, w = o.w, h = o.h, gap = R.gapPx;
+  const lo = h / 2, hi = Math.max(lo, h - Math.max(ARENA_HUD.fit.edgePx, o.insetB) - hPx);   // top range
+  const want = Math.min(hi, Math.max(lo, h - o.insetB - R.bottomShare * h - hPx));
+  const left = Math.max(ARENA_HUD.fit.edgePx, o.insetL), right = w - Math.max(ARENA_HUD.fit.edgePx, o.insetR) - wPx;
+  let bestX = (w - wPx) / 2, bestY = want, bestCost = Infinity, bestD = Infinity;
+  for (let pass = 0; pass < 3; pass++) {
+    const names = pass === 0 ? RADIO_ALL : RADIO_MUST;
+    const nc = 2 * RADIO_MUST.length + (pass === 0 ? 2 * RADIO_SOFT.length : 0);
+    for (let col = 0; col < 3; col++) {
+      const x0 = col === 0 ? (w - wPx) / 2 : col === 1 ? left : right, x1 = x0 + wPx;
+      if (col > 0 && right < left) break;
+      for (let c = -2; c < nc; c++) {
+        let y;
+        if (c === -2) y = want;
+        else if (c === -1) y = hi;
+        else {
+          const b = B[names[c >> 1]];
+          if (!b.on || b.x1 + gap <= x0 || b.x0 - gap >= x1) continue;
+          y = (c & 1) ? b.y0 - gap - hPx : b.y1 + gap;
+        }
+        if (y < lo - EPS || y > hi + EPS) continue;
+        const d = Math.abs(y - want);
+        if (pass < 2) {
+          if (d >= bestD || hitsAny(B, names, x0, y, x1, y + hPx, gap - EPS)) continue;
+          bestX = x0; bestY = y; bestD = d;
+          continue;
+        }
+        // pass 2: nothing clear, the least covered
+        const cost = coveredShare(B, RADIO_MUST, x0, y, x1, y + hPx, RADIO_READOUTS, RADIO_READOUT_WEIGHT);
+        if (cost < bestCost - EPS || (cost < bestCost + EPS && d < bestD)) { bestX = x0; bestY = y; bestCost = cost; bestD = d; }
+      }
+      if (pass < 2 && bestD < Infinity) break;   // a centred place before one at an edge
+    }
+    if (pass < 2 && bestD < Infinity) { bestCost = 0; break; }
+  }
+  res.left = bestX;
+  res.top = bestY;
+  res.ok = bestCost < EPS;   // touching (closer than gapPx) but covering nothing still counts as clear
+  res.cost = bestCost;
+  return res;
+}
+
+/**
+ * [C172 radio] Place and width of the radio window: its normal width (widthShare / maxWidthPx) first, then by widthStepPx
+ * narrower and wider in turn (minWidthPx .. the view between its edges) until fitRadio finds a clear place; none clear =
+ * the try that covers the least. heightOf(width) = the window's height at that width (Radio measures its box; the test
+ * estimates it). Message start / layout change only.
+ */
+export function placeRadio(o, out, heightOf, res, R = CAMPAIGN_RADIO) {
+  const w = o.w;
+  const base = Math.min(R.widthShare * w, R.maxWidthPx);
+  const wide = w - 2 * Math.max(ARENA_HUD.fit.edgePx, o.insetL, o.insetR);
+  let bLeft = 0, bTop = 0, bW = base, bH = 0, bCost = Infinity;
+  for (let j = 0; ; j++) {
+    const d = R.widthStepPx * Math.ceil(j / 2);
+    const narrowDone = base - d + R.widthStepPx <= R.minWidthPx;   // the last narrow try was minWidthPx
+    if (narrowDone && base + d > wide) break;
+    const tw = j % 2 ? Math.max(R.minWidthPx, base - d) : base + d;
+    if ((j % 2 && narrowDone) || tw > wide) continue;
+    const th = heightOf(tw);
+    fitRadio(o, out, tw, th, res, R);
+    if (res.ok) { res.width = tw; res.height = th; return res; }
+    if (res.cost < bCost - EPS) { bCost = res.cost; bLeft = res.left; bTop = res.top; bW = tw; bH = th; }
+  }
+  res.left = bLeft; res.top = bTop; res.width = bW; res.height = bH; res.ok = false; res.cost = bCost;
+  return res;
+}
+
+/**
+ * Sum over the named boxes that are on of the share of each box the rect covers (0 = none, 1 = one box whole); the first
+ * `heavy` names count `weight` times
+ */
+function coveredShare(B, names, x0, y0, x1, y1, heavy = 0, weight = 1) {
+  let a = 0;
+  for (let i = 0; i < names.length; i++) {
+    const b = B[names[i]];
+    if (!b.on) continue;
+    const dx = Math.min(x1, b.x1) - Math.max(x0, b.x0), dy = Math.min(y1, b.y1) - Math.max(y0, b.y0);
+    if (dx > 0 && dy > 0) a += ((i < heavy ? weight : 1) * dx * dy) / Math.max(EPS, (b.x1 - b.x0) * (b.y1 - b.y0));
+  }
+  return a;
+}
+
+// [C172 radio] the last layout of a HUD, by the element the HUD lives in (Hud publishes it, the campaign radio in the same
+// element reads it and listens for HUD_FIT_EVENT there)
+const PUBLISHED = new WeakMap();
+export const HUD_FIT_EVENT = 'smc-hud-fit';
+/** Hud: its fit input / result objects (kept, not copied) for the element `el`; null = forget */
+export function publishHudFit(el, o, out) {
+  if (!o) { PUBLISHED.delete(el); return; }
+  const p = PUBLISHED.get(el);
+  if (p) { p.o = o; p.out = out; } else PUBLISHED.set(el, { o, out });
+}
+/** The HUD layout published for `el`: { o, out } or null */
+export function publishedHudFit(el) {
+  return PUBLISHED.get(el) ?? null;
 }
 
 /**

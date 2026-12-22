@@ -17,6 +17,9 @@ import { HudMission } from './HudMission.js';   // [C92] campaign mission: objec
 import { hudWeaponName } from './weaponLabel.js';
 import { MAP_WATER_WARNING } from '../config.js';   // [C106] deep-water alert
 import { COCKPIT_LAYOUTS,DEFENSE_HUD, COCKPIT_DATA, CONTROLS_DEFAULTS, CONTROLS_RANGES, CROSSHAIR_COLOR_VALUES, CROSSHAIR_SHAPES, HUD_SCALE } from '../config.js';
+import { HUD_COMPASS } from '../config.js';   // [C164] world directions
+import { HUD_ARM_SHIELD } from '../config.js';   // [C172] arm shield durability row
+import { armShieldSteps, hasArmShieldRow } from './cockpit/hudValues.js';
 import { crosshairSvg } from './arenaStyles.js';   // [C38] crosshair shapes
 import { GlassHud } from './cockpit/GlassHud.js';   // [C32] HUD levels light / clear: instruments on the visor glass
 import { GlassHudVenus } from './cockpit/GlassHudVenus.js';   // [C37] the Venus variant (layout venus)
@@ -24,14 +27,16 @@ import { GlassHudMercury } from './cockpit/GlassHudMercury.js';   // [C41] the M
 import { GlassHudMars } from './cockpit/GlassHudMars.js';   // [C44] the Mars variant (layout mars)
 import { qualityTier } from './cockpit/screens.js';
 import { effectScale } from '../core/Graphics.js';
-import { createHudFit, createHudFitInput, fitAuxBox, fitHud } from './cockpit/hudFit.js';   // [C46] HUD size by the view, overlaps
+import { createHudFit, createHudFitInput, fitAuxBox, fitHud, HUD_FIT_EVENT, publishHudFit } from './cockpit/hudFit.js';   // [C46] HUD size by the view, overlaps
 import { AUX_KIND, AUX_SLOTS, auxWeaponOf } from '../sim/auxWeapons.js';   // [C85 QA fix] slot rows under the crosshair
 import { activeOf } from '../sim/activeAbilities.js';   // [C86] ability rows under the crosshair
 import { deepRadiusAt } from '../sim/barriers.js';      // [C134] the island's irregular deep edge (deep-water warning)
 import { HudAlerts } from './HudAlerts.js';   // [C59] alert strips, status marks, round-end banner (the Announcer feeds them)
 import { weaponLostKey } from './armState.js';   // [C60 QA] a dead arm: broken (Defense) / destroyed
 
+const TAU = Math.PI * 2;
 const ARM_STATE = Object.freeze({ READY: 0, RELOADING: 1, OVERHEATED: 2, DESTROYED: 3 });
+const ARM_SHIELD_TEXT = Object.freeze({ BROKEN: 0, OK: 1, UP: 2 });   // [C172] index into Hud.armShieldTexts
 
 export class Hud {
   /**
@@ -78,6 +83,9 @@ export class Hud {
     this.twistBox.style.width = `${cfg.twistIndicatorPx}px`;
     el('div', 'smc-twist-torso', this.twistBox);
     this.legsMark = el('div', 'smc-twist-legs', this.twistBox);
+    // [C164] level full: the world direction the torso faces (the glass HUD has the letters on its tape)
+    this.compassText = HUD_COMPASS.sides.map((side) => t(`arena.hud.compass.${side}`));
+    this.compassBox = el('div', 'smc-compass', tc, '');
 
     // crosshair
     const cross = el('div', 'smc-cross', root);
@@ -108,8 +116,17 @@ export class Hud {
       const bar = el('div', 'smc-bar', box);
       const fill = el('div', 'smc-fill', bar);
       const state = el('div', '', box, '');
-      return { box, name, fill, state, fillV: -1, stateV: -1, ammoV: -1, blockedV: null };
+      // [C172] durability of this arm's shield: a bar with its text on it (hidden without a shield; always built, a
+      // respawn / Steelfront assembly may bring a shield arm)
+      const shRow = el('div', 'smc-arm-shield', box);
+      shRow.style.display = 'none';
+      const shFill = el('div', 'smc-fill', shRow);
+      const shText = el('span', '', shRow, '');
+      return { box, name, fill, state, fillV: -1, stateV: -1, ammoV: -1, blockedV: null,
+        shRow, shFill, shText, shStep: -1, shTextV: -1 };
     });
+    // [C172] texts of the row by ARM_SHIELD_TEXT
+    this.armShieldTexts = [t('arena.hud.armShieldBroken'), t('arena.hud.armShield'), t('arena.hud.shieldUp')];
 
     this.damage = el('div', 'smc-damage', root);
     this.hint = el('div', 'smc-hint', root, t('arena.hud.clickToAim'));
@@ -138,6 +155,8 @@ export class Hud {
     // [C70] glyphs of the longest arm name (the glass arm readout boxes in hudFit are as wide as the part names)
     this.fitIn.armChars = this.arms.reduce((m, a) => Math.max(m, a.name.textContent.length), 0);
     this.fitIn.auxRows = this.auxRowCount();   // [C85 QA fix]
+    this.fitIn.armShield = hasArmShieldRow(sim.player);   // [C172]
+    this.combat.shieldInArms = this.fitIn.armShield;      // (level full until setHudLevel)
     // stat rows shown besides the armour row (targets hidden in Defense, time left only with a time limit)
     let rows = 0;
     for (const row of [this.statTargets, this.statKills, this.statAcc, this.statTime, this.statLeft]) {
@@ -185,6 +204,7 @@ export class Hud {
     o.touchOn = !!this.input?.touchActive;
     o.mirror = !!L?.mirror;
     this.fitTouch = o.touchOn;
+    o.tapeDy = this.mission && this.glass ? this.glass.tapeDy : 0;   // [C164 fix] the tape moved off the mission panel
     fitHud(o, f);
     const st = this.root.style;
     st.setProperty('--smc-hud-s', String(f.s));
@@ -199,6 +219,7 @@ export class Hud {
     this.glass?.setFit(f.glass, f.armDy);
     this.v.aimX = 1e9;   // the aim marker offset is divided by the crosshair group's scale: place it again
     this.placeAux(false);   // [C85 QA fix]
+    this.#publishFit();     // [C172 radio]
     this.onRefit?.(o, f);   // [C65] the rear view frame keeps clear of the new layout (Arena -> ArenaView.setRearLayout)
   }
 
@@ -248,7 +269,21 @@ export class Hud {
     this.auxBox.style.display = on ? '' : 'none';
     if (on) this.auxBox.style.top = `${top}px`;
     this.auxTop = top;
-    if (notify && moved) this.onRefit?.(this.fitIn, f);
+    if (notify && moved) {
+      this.#publishFit();   // [C172 radio]
+      this.onRefit?.(this.fitIn, f);
+    }
+  }
+
+  /**
+   * [C172 radio] The layout for the campaign radio (same parent element): hudFit.publishHudFit + HUD_FIT_EVENT on the
+   * parent. Layout changes only.
+   */
+  #publishFit() {
+    const parent = this.root.parentElement;
+    if (!parent) return;
+    publishHudFit(parent, this.fitIn, this.fit);
+    parent.dispatchEvent(new Event(HUD_FIT_EVENT));
   }
 
   /**
@@ -286,6 +321,7 @@ export class Hud {
     this.fitIn.level = level;
     this.fitIn.cockpit = glass?.layout ?? COCKPIT_DATA.layout;
     this.fitIn.ring = glass?.ring ?? COCKPIT_DATA.glass.ring;
+    this.combat.shieldInArms = this.fitIn.armShield && !onGlass;   // [C172] "shield up" is said by the arm's row there
     this.refit();
   }
 
@@ -334,7 +370,7 @@ export class Hud {
 
   /** Forget cached values (new round) */
   reset() {
-    this.v = { hp: -1, hpFill: -1, legs: 1e9, alive: -1, kills: -1, acc: -1, time: -1,
+    this.v = { hp: -1, hpFill: -1, legs: 1e9, side: -1, alive: -1, kills: -1, acc: -1, time: -1,
       aimX: 1e9, aimY: 1e9, aimOn: null, hint: null, lock: -1, lockStep: -1, spectate: null, left: -1, lockLabel: '' };
     this.lockLabel.textContent = '';
     this.lockLabel.classList.remove('smc-on');
@@ -386,6 +422,8 @@ export class Hud {
       a.name.textContent = hudWeaponName(p.arms[i].weapon, 'frame');
       a.fillV = -1; a.stateV = -1; a.ammoV = -1; a.blockedV = null;
     }
+    this.fitIn.armShield = hasArmShieldRow(p);   // [C172]
+    this.combat.shieldInArms = this.fitIn.armShield && !this.glass;
     this.instruments.painter?.refreshArmLabels(this.sim);
     this.glass?.refreshArmLabels?.(this.sim);
     this.fitIn.armChars = this.arms.reduce((m, a) => Math.max(m, a.name.textContent.length), 0);
@@ -485,6 +523,8 @@ export class Hud {
 
     if (aim.energy) this.instruments.update(aim.torsoYaw, aim.energy);
     this.glass?.update(aim, markers, performance.now());   // [C32]
+    // [C164 fix] campaign: the mission panel grew / shrank and the glass moved its tape: the other parts follow (rare)
+    if (this.mission && this.glass && this.glass.tapeDy !== this.fitIn.tapeDy) this.refit();
     // [C85 QA fix] the energy triangle was placed again (console layout / glass): the slot rows keep clear of it
     if (this.instruments.triVersion !== this.auxTriVersion) this.placeAux(true);
 
@@ -512,6 +552,14 @@ export class Hud {
     const half = this.cfg.twistIndicatorPx / 2;
     const legs = Math.round((aim.twist / p.def.twistMax) * half);
     if (legs !== v.legs) { v.legs = legs; this.legsMark.style.transform = `translateX(${legs}px)`; }
+    // [C164] nearest world direction (clockwise = -yaw, 0 = north = -z)
+    const sides = this.compassText.length;
+    const side = ((Math.round((-aim.torsoYaw / TAU) * sides) % sides) + sides) % sides;
+    if (side !== v.side) {
+      v.side = side;
+      this.compassBox.textContent = this.compassText[side];
+      this.compassBox.classList.toggle('smc-compass-minor', side % 2 === 1);
+    }
 
     // duel: enemies standing / total; targets: targets standing / total
     // [C94 QA] campaign: neutral sides (mech.neutral, sides.js) fight each other, not the player - not counted as enemies
@@ -537,7 +585,10 @@ export class Hud {
       if (left !== v.left) { v.left = left; this.statLeft.textContent = formatTime(left, this.cfg.secondsPerMinute); }
     }
 
-    for (let i = 0; i < this.arms.length; i++) this.updateArm(this.arms[i], p.arms[i], p.overheated);
+    for (let i = 0; i < this.arms.length; i++) {
+      this.updateArm(this.arms[i], p.arms[i], p.overheated);
+      if (!this.glass) this.updateArmShield(this.arms[i], p, i);   // [C172] (light / clear: GlassHud draws it)
+    }
     this.combat.update(dt, aim.torsoYaw, markers);
     this.defense?.update(dt, aim.torsoYaw, markers);   // [C25]
     // [v48 QA fix] a Defense slot box was shown / hidden / placed again: the slot rows keep clear of it (no refit)
@@ -617,6 +668,26 @@ export class Hud {
     if (blocked !== view.blockedV) { view.blockedV = blocked; view.box.classList.toggle('smc-blocked', blocked); }
   }
 
+  /**
+   * [C172] Durability row of arm i's shield (level full): DOM only when the step or the text changes. Broken = an empty
+   * bar with the "shield broken" text until the shield has HP again; a lost arm hides the row (CSS, .smc-lost).
+   */
+  updateArmShield(view, p, i) {
+    const step = armShieldSteps(p, i, HUD_ARM_SHIELD.steps);
+    if (step !== view.shStep) {
+      if ((step < 0) !== (view.shStep < 0)) view.shRow.style.display = step < 0 ? 'none' : '';
+      view.shStep = step;
+      if (step >= 0) view.shFill.style.transform = `scaleX(${step / HUD_ARM_SHIELD.steps})`;
+    }
+    if (step < 0) return;
+    const text = step === 0 ? ARM_SHIELD_TEXT.BROKEN
+      : p.shieldUp[p.arms[i].mount.index] >= this.sim.world.damage.raisedCoverFrom ? ARM_SHIELD_TEXT.UP : ARM_SHIELD_TEXT.OK;
+    if (text === view.shTextV) return;
+    view.shTextV = text;
+    view.shText.textContent = this.armShieldTexts[text];
+    view.shRow.classList.toggle('smc-broken', text === ARM_SHIELD_TEXT.BROKEN);
+  }
+
   dispose() {
     this.alerts.dispose();     // [C59]
     this.defense?.dispose();   // [C25] (its elements live in this root / the crosshair)
@@ -627,6 +698,7 @@ export class Hud {
     this.glass = null;
     this.instruments.dispose();
     this.combat.dispose();     // [C82] name tags
+    if (this.root.parentElement) publishHudFit(this.root.parentElement, null);   // [C172 radio]
     this.root.remove();
   }
 }

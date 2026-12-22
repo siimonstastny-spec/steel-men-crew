@@ -56,6 +56,9 @@ import { unitHitStructure } from './steelfront.js';   // [C124] a wave unit's sh
 import { createShop, resetShop, stepShop } from './steelfrontShop.js';   // [C126] Steelfront assembly (parts during the match)
 import { createJungle, resetJungle, stepJungle, hashJungle } from './steelfrontJungle.js';   // [C125] jungle camps, bosses
 import { createPractice, resetPractice, stepPractice, hashPractice } from './practice.js';   // [C135] Practice (range, room)
+import { stepParts, hashParts } from './partMechanics.js';   // [C180] command aura, reactor, damper, cooling
+import { createArmor, resetArmor, stepArmor, addShred, hashArmor } from './armorMods.js';   // [C180] drill fist, rivet gun
+import { stepHarpoons } from './harpoon.js';   // [C180]
 
 export const PHASE = Object.freeze({ PLAYING: 'playing', OVER: 'over' });
 export { MODE, RESULT };
@@ -140,6 +143,7 @@ export class ArenaSim {
     // [C135] Practice (match.practice): roles, the room and the respawns (practice.js); before the brains (they read them)
     this.practice = null;
     if (this.match.practice) createPractice(this, arena);
+    createArmor(this);   // [C180] armour debts of the mechs, monsters, vehicles and structures made above
     // mech 0's own stats object (HUD, round-over screen, single player) plus the round's tick count
     this.stats = this.player.stats;
     this.stats.ticks = 0;
@@ -174,6 +178,7 @@ export class ArenaSim {
     this.timedOut = false;
     this.events.clear();
     this.projectiles.clear();
+    resetArmor(this);   // [C180]
     if (this.structures) resetStructures(this);   // C74: the structure boxes leave the obstacles before the spawn roll
     if (this.spawnRng) this.rollSpawnZones(seed);   // block C27: new start points before the mechs go back to them
     // C78: no levels, nothing unlocked (every mech back to its pilot bonus) - before resetEnergy, which reads the factors
@@ -254,8 +259,11 @@ export class ArenaSim {
     if (this.world.aux) for (let i = 0; i < mechs.length; i++) stepAux(this, mechs[i], this.commandFor(i, playerCmd), dt);
     // 4c. block C86: charge hits of this tick, cloak broken by this tick's shots, who is cloaked / revealed
     if (this.world.act) stepActive(this, dt);
+    stepHarpoons(this, dt);   // [C180] flight, hold (damage, slow, pull), return
     this.projectiles.step(this, dt);
+    stepArmor(this, dt);      // [C180] armour debts run out
     stepAbilities(this, dt);   // C83: part / area shield recharge, self-repair (after this tick's shots and hits)
+    stepParts(this, dt);       // [C180] aura, reactor heat -> the next tick's fire rate and spread
     if (this.crystals) stepCrystals(this, dt);       // C74: pick-up after this tick's moves and kills
     if (this.upgrades) stepUpgrades(this);           // C78: levels unlocked by a boss killed this tick
     if (this.defense) stepRespawn(this, dt);
@@ -438,8 +446,9 @@ export class ArenaSim {
     let yaw = Math.atan2(-dx, -dz);
     let pitch = Math.atan2(dy, Math.sqrt(dx * dx + dz * dz));
     if (weapon.spread > 0) {
-      yaw += this.spreadRoll() * weapon.spread;
-      pitch += this.spreadRoll() * weapon.spread;
+      const spread = owner >= 0 ? weapon.spread * this.mechs[owner].spreadFactor : weapon.spread;   // [C180] aura, damper legs
+      yaw += this.spreadRoll() * spread;
+      pitch += this.spreadRoll() * spread;
     }
     const cp = Math.cos(pitch);
     const v = weapon.projectileSpeed;
@@ -448,6 +457,7 @@ export class ArenaSim {
     if (p) {
       p.dmgKind = weapon.damageKind;   // [C83] mechs and targets / turrets alike (world.js prepareWeapon)
       p.fx = weapon; p.fxId = p.id;    // [C88] visual only: which weapon's effect models the view draws
+      if (weapon.special) this.projectiles.mark(p, weapon);   // [C180] plasma ball, rivets (world.js prepareWeapon)
     }
     return p;
   }
@@ -480,10 +490,24 @@ export class ArenaSim {
       if (p.splash > 0 && this.vehicles) vehicleSplash(this, p, hit);   // C95: and on the campaign vehicles
       return false;
     }
-    this.applyHit(p.owner, p.damage, p.sx, p.sz, hit, !p.reflected, true, false, p.dmgKind, true);
+    if (p.pierce > 0) this.armor.pierce = p.pierce;   // [C180] this hit ignores a share of the armour
+    const landed = this.applyHit(p.owner, p.damage, p.sx, p.sz, hit, !p.reflected, true, false, p.dmgKind, true);
+    this.armor.pierce = 0;
+    if (p.shred && landed) this.shredArmor(p.shred, hit, p.team);   // [C180] rivets: the target's armour debt
     if (p.splash > 0) auxSplash(this, p, hit);   // block C85
     if (p.splash > 0 && this.vehicles) vehicleSplash(this, p, hit);   // C95
     return false;
+  }
+
+  /** [C180] Armour debt of the body at `hit` (armorMods.js): mech, monster, vehicle or an enemy Steelfront structure */
+  shredArmor(shred, hit, team) {
+    let i = hit.index;
+    if (hit.surface === SURFACE.OBSTACLE) {
+      if (!this.steelfront) return;
+      i = structureOfBox(this, hit.index);
+      if (i < 0 || this.steelfront.list[i].team === team) return;
+    }
+    addShred(this, shred, hit.surface, i);
   }
 
   /**
@@ -602,6 +626,8 @@ export class ArenaSim {
     }
     hashAux(this, add);   // block C85: slot weapons, stunned mechs / monsters (none: the hash as before)
     hashActive(this, add);   // block C86: active abilities, mechs off the ground (none: the hash as before)
+    hashParts(this, add);    // [C180] aura, reactor, harpoon, beam ramp (none: the hash as before)
+    hashArmor(this, add);    // [C180] armour debts (none: the hash as before)
     for (const b of this.brains) if (b) b.hash(add);
     add(this.result); add(this.winnerTeam); add(this.endTimer); add(this.timedOut ? 1 : 0);
     for (const t of this.targets) {
@@ -615,6 +641,7 @@ export class ArenaSim {
       add(q.x); add(q.y); add(q.z); add(q.vx); add(q.vy); add(q.vz); add(q.life); add(q.target);
       // [C83] a reflected projectile changed team / owner / damage (rng): only then, matches without a reflection hash as before
       if (q.reflected) { add(1); add(q.team); add(q.owner); add(q.damage); }
+      if (q.pass) { add(q.hitCount); add(q.passHits); }   // [C180] a plasma ball
     }
     for (const p of this.mechs) {
       const s = p.stats;

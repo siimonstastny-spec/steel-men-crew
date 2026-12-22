@@ -6,10 +6,16 @@
 // Abilities (part.abilities of the workshop catalog, Crew units by data/loadout.json abilities.active; the simulation
 // gets them through def.abilities.other of block C83 - balance.mechs.<id>.abilities.list):
 //   flight  (Jetpack torso, Q)  ballistic jump towards the crosshair (torso yaw): horizontal distance = the aim point's,
-//           clamped to [flight.minRange, range]; apex `height` over the takeoff -> landing line (RTS climb / cruise /
-//           descent profile, flight.climbShare), horizontal speed `speed`. Lands on the ground or on a roof (an obstacle
-//           top under the landing point that the apex clears); a landing point inside an obstacle that is too tall -> the
-//           nearest free spot back along the path. The arms still fire, no steering, no sprint. Cooldown at takeoff (RTS).
+//           clamped to [flight.minRange, range]; cruise height = `height` over the takeoff (never climbed faster than
+//           flight.maxClimbSpeed), whatever the landing: from there it flies only level or down. [C170]
+//           Curve in seconds (section "flight curve"): climb flight.climbSeconds whatever the distance, at least
+//           holdSeconds at the cruise height, then a fall (gravity, at most flight.maxFallSpeed) that takes as long as the
+//           drop needs; the way speeds up during the climb, brakes over the last brakeSeconds, at most `speed`. An obstacle
+//           near the start / the landing delays the way (mech.actGo) / brings the mech over the landing sooner
+//           (mech.actTail), so the feet are above its top before the body is over it. Lands on the ground or on a roof (an
+//           obstacle top under the landing point that the cruise height clears); a landing point inside an obstacle that is
+//           too tall -> the nearest free spot back along the path. The arms still fire, no steering, no sprint.
+//           Cooldown at takeoff (RTS).
 //   hopRun  (Speed / Sprint legs, E)  short hop forward along the legs (range, height); no RTS cooldown ->
 //           hop.cooldown, + hop.heat heat (cannot be spammed). Lands on low obstacles; a wall ends it (the mech falls).
 //   charge  (Charge, E)  dash forward along the legs at walkSpeed x speedFactor (x the legs / move energy share) for
@@ -22,6 +28,8 @@
 //           the mech stands (leg / side speed <= cloak.standSpeed); the time runs on meanwhile. Cooldown when it ends.
 //   detection (Recon torso, passive)  enemies within `radius` are revealed (a cloak there does not hide them); the view
 //           shows their markers through walls (ArenaView).
+//   harpoon (Harpoon torso, Q)  [C180] hooks the enemy under the crosshair, hurts, slows and pulls it: src/sim/harpoon.js (host only)
+//   blink   (Phase legs, E)     [C180] at once up to `range` m the way the mech moves, walls do not matter (function blink)
 // Height: mech.alt = feet over the ground (barriers.js groundAt) - 0 for every mech that never jumps (all hit tests, the
 // eye, the view add it). A mech on a roof stands at alt > 0, walks on it and falls (gravity) once it leaves the edge;
 // obstacles lower than its feet + stepHeight do not block it.
@@ -31,7 +39,7 @@
 // detection) only in ArenaSim. State hash: hashActive (only mechs with abilities / off the ground - other matches hash as
 // before C86).
 
-import { EV, SURFACE } from './events.js';
+import { EV, SURFACE, HARPOON_PHASE } from './events.js';
 import { eyePosition, aimDirection } from './aim.js';
 import { castSegment, createHit } from './raycast.js';
 import { groundAt, clampToIsland } from './barriers.js';   // [C107] clampToIsland: knockMech (island)
@@ -44,11 +52,14 @@ import { damageMonster } from './monsters.js';
 import { monsterAimY } from './monsterRef.js';
 import { TEAM } from './world.js';
 import { AUX_SLOT, AUX_SLOTS, ABILITY_FLAGS } from './auxWeapons.js';
+import { slotCooldownFactor, knockShare } from './partMechanics.js';   // [C180] cooling / damper legs
+import { reachable } from './reach.js';                               // [C180] blink: no closed pocket of the map
 import { DEG_TO_RAD, clamp, lerp } from './math.js';
 import { Rng, seedFrom } from './Rng.js';   // bot ability sets (prepareActiveWorld only, never per tick)
 
 /** Ability of a slot (ACTIVE_START ev.c; prepared ability .kind) */
-export const ACT_KIND = Object.freeze({ NONE: 0, FLIGHT: 1, HOP: 2, CHARGE: 3, CLOAK: 4 });
+export const ACT_KIND = Object.freeze({ NONE: 0, FLIGHT: 1, HOP: 2, CHARGE: 3, CLOAK: 4,
+  HARPOON: 5, BLINK: 6 });   // [C180] no ACTIVE_START: they send EV.HARPOON / EV.BLINK
 /** Running move of a mech (mech.actMove; ACTIVE_END ev.b; FALL only in ACTIVE_END: a fall is no move) */
 export const ACT_MOVE = Object.freeze({ NONE: 0, FLIGHT: 1, HOP: 2, CHARGE: 3, FALL: 4 });
 /** Why a move ended (ACTIVE_END ev.d) */
@@ -65,7 +76,7 @@ export const ACT_STATUS = Object.freeze({ NONE: 0, READY: 1, ACTIVE: 2, COOLDOWN
 export const FLIGHT_PHASE = Object.freeze({ NONE: 0, TAKE_OFF: 1, FLY: 2, LAND: 3 });
 
 const KIND_OF_TYPE = Object.freeze({ flight: ACT_KIND.FLIGHT, hopRun: ACT_KIND.HOP, charge: ACT_KIND.CHARGE,
-  cloak: ACT_KIND.CLOAK });
+  cloak: ACT_KIND.CLOAK, harpoon: ACT_KIND.HARPOON, blink: ACT_KIND.BLINK });
 const DETECTION_TYPE = 'detection';
 // = AUX_SLOT.TORSO / LEGS (auxWeapons.js); literals: no imported binding is read while the module loads (import cycles)
 const SLOT_OF_NAME = Object.freeze({ torso: 0, legs: 1 });
@@ -75,6 +86,8 @@ const MONSTER_HIT_BASE = 1 << 20;
 const EPS = 1e-6;
 const TIMER_SNAP = 1e-6;   // cooldown / cloak / move time within this of its end counts as over (float sums of dt)
 const ALT_SNAP = 1e-4;     // m: a height this close to the support counts as standing on it
+const PATH_SKIN = 0.01;    // [C170] m: a flight's body is this much slimmer over tops (sliding along a wall is no overlap)
+const SOLVE_STEPS = 30;    // [C170] bisection steps of solveShare (start of a flight only)
 
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
 const pos = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : d);
@@ -90,8 +103,12 @@ function prepareRules(A) {
     gravity: pos(A.gravity, 1),
     landEventSpeed: Math.max(0, num(A.landEventSpeed, 0)),
     flightMinRange: Math.max(0, num(F.minRange, 0)),
-    climbShare: clamp(num(F.climbShare, 0.5), EPS, 0.5),
-    flightMinDuration: pos(F.minDuration, EPS),
+    // [C170] flight curve: s of the climb, shortest s at the cruise height, fastest fall, s the way brakes at its end
+    flightClimb: pos(F.climbSeconds, 1),
+    flightClimbSpeed: pos(F.maxClimbSpeed, Infinity),   // m/s at the fastest point of the climb: caps the height
+    flightHold: Math.max(0, num(F.holdSeconds, 0)),
+    flightFallSpeed: pos(F.maxFallSpeed, Infinity),
+    flightBrake: pos(F.brakeSeconds, 1),
     aimReach: pos(F.aimReach, 1),   // x range: how far the crosshair cast looks for the landing distance
     roofInset: Math.max(0, num(F.roofInset, 0)),
     searchStep: pos(F.searchStep, 1),
@@ -139,6 +156,21 @@ function prepareAbility(a, k, R) {
     whileMoving: a.whileMoving === true,
     breaksOnAttack: a.breaksOnAttack === true,
     clips: a.clips && typeof a.clips === 'object' ? a.clips : null,   // flight: { takeOff, fly, land } skeleton clip names
+    ...(kind === ACT_KIND.HARPOON ? prepareHarpoon(a) : null),        // [C180]
+  };
+}
+
+/** [C180] Fields of the harpoon (harpoon.js) besides range, duration and cooldown */
+function prepareHarpoon(a) {
+  const d = a.damagePerSecond && typeof a.damagePerSecond === 'object' ? a.damagePerSecond : null;
+  const phys = num(d?.physical, 0), energy = num(d?.energy, 0);
+  return {
+    breakRange: Math.max(num(a.breakRange, 0), num(a.range, 0)),
+    dps: Math.max(0, phys + energy),
+    damageKind: damageKindOf(energy > phys ? 'energy' : 'physical'),
+    slowFactor: clamp(num(a.slowFactor, 1), 0, 1),
+    pullSpeed: Math.max(0, num(a.pullSpeed, 0)),
+    pullRefMass: pos(a.pullRefMass, Infinity),
   };
 }
 
@@ -239,6 +271,7 @@ export function resetActive(m) {
   m.alt = 0; m.prevAlt = 0; m.vy = 0;   // feet over the ground (m), vertical speed of a fall (m/s)
   m.actMove = ACT_MOVE.NONE; m.actSlot = -1; m.actT = 0; m.actDur = 0;
   m.actFromX = 0; m.actFromZ = 0; m.actFromY = 0; m.actToX = 0; m.actToZ = 0; m.actToY = 0; m.actApex = 0;
+  m.actGo = 0; m.actTail = 0;   // [C170] flight: s the way waits at the start / has arrived before the landing
   m.actHeld = 0;    // bit k = the command held slot k last tick (a press = an edge)
   m.actHit = -1;    // charge contact this tick (mech index / MONSTER_HIT_BASE + slot), consumed by stepActive
   m.cloak = 0; m.cloakSlot = -1; m.cloaked = false; m.revealed = false; m.cloakShots = 0;
@@ -264,6 +297,9 @@ export function activeStatus(R, m, k) {
   const a = activeOf(R, m, k);
   if (!a) return ACT_STATUS.NONE;
   if (!m.alive) return ACT_STATUS.BUSY;
+  if (a.kind === ACT_KIND.HARPOON && (m.harpoon.phase === HARPOON_PHASE.FLIGHT || m.harpoon.phase === HARPOON_PHASE.HOLD)) {
+    return ACT_STATUS.ACTIVE;   // [C180]
+  }
   if (a.kind === ACT_KIND.CLOAK ? m.cloak > 0 && m.cloakSlot === k : m.actMove !== ACT_MOVE.NONE && m.actSlot === k) {
     return ACT_STATUS.ACTIVE;
   }
@@ -284,11 +320,159 @@ export function detectRadius(R, m) {
   return R && m.alive ? actDefOf(m.def, R).detect : 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------- flight curve
+// [C170] The only place that knows the shape of a flight (simulation, client prediction, jetpack clips of MechsView).
+// Height: from actFromY to the cruise height in flightClimb s (smoothstep), level, then a fall from rest (gravity, at most
+// flightFallSpeed) that reaches actToY at the end of the flight: its length follows from the drop (fallTime).
+// Way: waits actGo s, speeds up for flightClimb s, steady, brakes for flightBrake s, done actTail s before the landing.
+
 /** Phase of a running flight (FLIGHT_PHASE; view: jetpack clips) */
 export function flightPhase(R, m) {
   if (!R || m.actMove !== ACT_MOVE.FLIGHT || !(m.actDur > 0)) return FLIGHT_PHASE.NONE;
-  const t = m.actT / m.actDur;
-  return t < R.climbShare ? FLIGHT_PHASE.TAKE_OFF : t > 1 - R.climbShare ? FLIGHT_PHASE.LAND : FLIGHT_PHASE.FLY;
+  return m.actT < R.flightClimb ? FLIGHT_PHASE.TAKE_OFF
+    : m.actDur - m.actT < flightFall(R, m) ? FLIGHT_PHASE.LAND : FLIGHT_PHASE.FLY;
+}
+
+/** Time of a running flight's phase: the share 0..1 of the climb / fall, the seconds flown level in FLY */
+export function flightPhaseTime(R, m, phase) {
+  if (phase === FLIGHT_PHASE.TAKE_OFF) return clamp(m.actT / R.flightClimb, 0, 1);
+  if (phase === FLIGHT_PHASE.LAND) return clamp(1 - (m.actDur - m.actT) / Math.max(EPS, flightFall(R, m)), 0, 1);
+  return Math.max(0, m.actT - R.flightClimb);
+}
+
+/** Share of the climb's height at share p of its time; its highest speed = CLIMB_PEAK x the mean */
+const climbEase = (p) => p * p * (3 - 2 * p);
+const CLIMB_PEAK = 1.5;
+/** Way of a speed-up (smoothstep of the speed) at share p of its time, in full speed x its time (0 .. 0.5) */
+const rampWay = (p) => p * p * p * (1 - p / 2);
+
+/** The share p (0..1) at which the growing curve fn(p) reaches v (bisection; only at the start of a flight) */
+function solveShare(fn, v) {
+  if (v <= 0) return 0;
+  if (v >= fn(1)) return 1;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < SOLVE_STEPS; i++) {
+    const p = (lo + hi) / 2;
+    if (fn(p) < v) lo = p; else hi = p;
+  }
+  return hi;
+}
+
+/** s the way needs from rest for its first `d` m: speeding up to v m/s over T s, then steady (braking: read backwards) */
+function rampTime(d, v, T) {
+  const ramp = v * T / 2;   // m of the speed-up
+  return d < ramp ? T * solveShare(rampWay, d / (v * T)) : T + (d - ramp) / v;
+}
+
+/** s a fall from rest takes for `drop` m: gravity up to flightFallSpeed, then steady */
+function fallTime(R, drop) {
+  const t = R.flightFallSpeed / R.gravity;         // s to the highest speed
+  const free = R.flightFallSpeed * t / 2;          // m fallen by then
+  return drop <= free ? Math.sqrt(2 * Math.max(0, drop) / R.gravity) : t + (drop - free) / R.flightFallSpeed;
+}
+
+/** m fallen from rest after t s */
+function fallen(R, t) {
+  const t1 = Math.min(t, R.flightFallSpeed / R.gravity);
+  return R.gravity * t1 * t1 / 2 + (t > t1 ? R.flightFallSpeed * (t - t1) : 0);
+}
+
+/** Highest feet of a flight (world y) */
+const flightCruise = (m) => Math.max(m.actFromY, m.actToY) + m.actApex;
+/** s of a flight's fall (the last part of its time) */
+const flightFall = (R, m) => fallTime(R, flightCruise(m) - m.actToY);
+
+/** Feet (world y) of a running flight now */
+function flightFeet(R, m) {
+  const cruise = flightCruise(m);
+  const t = flightFall(R, m) - (m.actDur - m.actT);   // s since the fall began
+  if (t > 0) return Math.max(m.actToY, cruise - fallen(R, t));
+  return m.actFromY + (cruise - m.actFromY) * climbEase(clamp(m.actT / R.flightClimb, 0, 1));
+}
+
+/** Share 0..1 of a running flight's way now */
+function flightWay(R, m) {
+  const A = R.flightClimb, B = R.flightBrake;
+  const T = m.actDur - m.actGo - m.actTail;   // s the way takes
+  const full = T - (A + B) / 2;               // s it would take at its steady speed
+  if (!(full > EPS)) return 1;
+  const t = clamp(m.actT - m.actGo, 0, T);
+  const gone = t < A ? A * rampWay(t / A) : T - t < B ? full - B * rampWay((T - t) / B) : t - A / 2;
+  return clamp(gone / full, 0, 1);
+}
+
+const span = { from: 0, to: 0 };   // crossing(): m along the way where the body is over the obstacle
+
+const widen = (a, b) => { if (b > a) { if (a < span.from) span.from = a; if (b > span.to) span.to = b; } };
+
+/** crossing(): the part of the way (from (fx, fz) along the unit (ux, uz)) inside a rect */
+function crossRect(fx, fz, ux, uz, x0, z0, x1, z1) {
+  let a = -Infinity, b = Infinity;
+  if (Math.abs(ux) < EPS) { if (fx <= x0 || fx >= x1) return; }
+  else { const p = (x0 - fx) / ux, q = (x1 - fx) / ux; a = Math.max(a, Math.min(p, q)); b = Math.min(b, Math.max(p, q)); }
+  if (Math.abs(uz) < EPS) { if (fz <= z0 || fz >= z1) return; }
+  else { const p = (z0 - fz) / uz, q = (z1 - fz) / uz; a = Math.max(a, Math.min(p, q)); b = Math.min(b, Math.max(p, q)); }
+  widen(a, b);
+}
+
+/** crossing(): the part of the way inside a circle */
+function crossCircle(fx, fz, ux, uz, cx, cz, r) {
+  const dx = cx - fx, dz = cz - fz;
+  const mid = dx * ux + dz * uz;
+  const h2 = r * r - (dx * dx + dz * dz - mid * mid);
+  if (h2 <= 0) return;
+  const h = Math.sqrt(h2);
+  widen(mid - h, mid + h);
+}
+
+/** Part of a way of `dist` m on which a circle r overlaps obstacle o's rect (as overlapsRect) -> span; false = never */
+function crossing(fx, fz, ux, uz, dist, r, o) {
+  span.from = Infinity; span.to = -Infinity;
+  crossRect(fx, fz, ux, uz, o.minX - r, o.minZ, o.maxX + r, o.maxZ);
+  crossRect(fx, fz, ux, uz, o.minX, o.minZ - r, o.maxX, o.maxZ + r);
+  crossCircle(fx, fz, ux, uz, o.minX, o.minZ, r);
+  crossCircle(fx, fz, ux, uz, o.maxX, o.minZ, r);
+  crossCircle(fx, fz, ux, uz, o.minX, o.maxZ, r);
+  crossCircle(fx, fz, ux, uz, o.maxX, o.maxZ, r);
+  span.from = Math.max(0, span.from); span.to = Math.min(dist, span.to);
+  return span.to > span.from + EPS;
+}
+
+const plan = { dur: 0, go: 0, tail: 0 };
+
+/**
+ * Times of a flight from (fx, fz) at feet fromY to (tx, tz) at toY, highest feet `cruise`, at most `speed` m/s -> plan
+ * { dur, go, tail }. Every obstacle the flight clears is looked up once here: `go` = how long the way waits so the climb
+ * is above its top when the body gets over it, `tail` = how long before the landing the way must be done so the fall
+ * passes its top only once the body is clear of it. Both make the flight longer, never the climb faster.
+ */
+function planFlight(arena, radius, fx, fz, fromY, tx, tz, toY, cruise, speed, R) {
+  const A = R.flightClimb, B = R.flightBrake;
+  const fall = fallTime(R, cruise - toY);
+  const least = Math.max(A + R.flightHold + fall, A + B);   // s of a flight without waits (the speed-up and the brake fit in)
+  const dx = tx - fx, dz = tz - fz;
+  const dist = Math.sqrt(dx * dx + dz * dz);
+  plan.go = 0; plan.tail = 0;
+  plan.dur = least;
+  if (!(dist > EPS)) return;
+  const v = Math.min(speed, dist / (least - (A + B) / 2));   // steady speed of the way
+  const ux = dx / dist, uz = dz / dist;
+  const r = radius - PATH_SKIN;
+  const obs = arena.obstacles;
+  for (let i = 0; i < obs.length; i++) {
+    const o = obs[i];
+    if (o.maxY > cruise || (o.maxY <= fromY && o.maxY <= toY)) continue;   // a wall ends the flight / under the whole curve
+    if (!crossing(fx, fz, ux, uz, dist, r, o)) continue;
+    if (o.maxY > fromY) {
+      const above = A * solveShare(climbEase, (o.maxY - fromY) / (cruise - fromY));   // s until the climb is over its top
+      plan.go = Math.max(plan.go, above - rampTime(span.from, v, A));
+    }
+    if (o.maxY > toY) {
+      const under = fall - fallTime(R, cruise - o.maxY);   // s before the landing at which the fall passes its top
+      plan.tail = Math.max(plan.tail, under - rampTime(dist - span.to, v, B));
+    }
+  }
+  plan.dur = plan.go + dist / v + (A + B) / 2 + plan.tail;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- terrain
@@ -401,10 +585,66 @@ const eye = { x: 0, y: 0, z: 0 };
 const dir = { x: 0, y: 0, z: 0 };
 const hitScratch = createHit();
 
+const spot = { x: 0, z: 0 };   // blink: scratch of the island's edge
+
+/** [C180] May mech m land from a blink at (x, z), feet at y: free ground (freeAt), dry, under no other team's hangar roof */
+function blinkFree(sim, m, x, z, y, R) {
+  const arena = sim.world.arena;
+  const r = sim.rules.mech.radius;
+  if (!freeAt(arena, m.team, x, z, y, r, R.stepHeight, sim.rules.mech.height)) return false;
+  // [C180 round 2] no closed pocket of the map (on a top it can walk off: no question of the ground around)
+  if (y <= groundAt(arena, x, z) + ALT_SNAP && !reachable(arena.reach, x, z)) return false;
+  const roofs = arena.roofs;
+  if (roofs) for (let i = 0; i < roofs.length; i++) if (roofs[i].team !== m.team && overlapsRect(x, z, r, roofs[i])) return false;
+  if (!arena.water) return true;
+  spot.x = x; spot.z = z;
+  return !clampToIsland(arena, spot, r);
+}
+
+/**
+ * [C180] Blink of the phase legs: at once up to a.range m the way the mech moves (command throttle / side step against the legs;
+ * standing: where the torso looks), walls do not matter. The place must be free ground of the map (blinkFree), else the next
+ * nearer one (partMechanics.blinkStep); none farther than blinkMin = nothing happens, no cooldown. Only the static world is
+ * asked, so the client's prediction finds the same place; a body standing there pushes the mech aside in the next tick
+ * (collideBody). Returns true when it moved. No allocation.
+ */
+function blink(sim, m, a, cmd, R) {
+  const P = sim.world.parts;
+  if (!P) return false;
+  const arena = sim.world.arena;
+  const t = clamp(num(cmd.throttle, 0), -1, 1), s = clamp(num(cmd.strafe, 0), -1, 1);
+  const yaw = m.legYaw + (t === 0 && s === 0 ? m.twist : 0);
+  const sn = Math.sin(yaw), cs = Math.cos(yaw);
+  let ux = -sn, uz = -cs;
+  if (t !== 0 || s !== 0) {
+    ux = -sn * t + cs * s; uz = -cs * t - sn * s;   // forward = (-sin, -cos), right = (cos, -sin)
+    const l = Math.sqrt(ux * ux + uz * uz);
+    ux /= l; uz /= l;
+  }
+  const feet = feetOf(arena, m);
+  for (let d = a.range; d >= P.blinkMin && d > 0; d -= P.blinkStep) {
+    const x = m.x + ux * d, z = m.z + uz * d;
+    const y = supportAt(arena, x, z, feet, R.stepHeight);
+    if (!blinkFree(sim, m, x, z, y, R)) continue;
+    const e = sim.events.push(EV.BLINK, m.index, 0, y, m.x, feet, m.z);
+    if (e) { e.u = x; e.v = z; }
+    m.x = m.prevX = x; m.z = m.prevZ = z;   // no way in between for the view either
+    m.alt = m.prevAlt = Math.max(0, y - groundAt(arena, x, z));
+    if (m.alt < ALT_SNAP) m.alt = m.prevAlt = 0;
+    return true;
+  }
+  return false;
+}
+
 /** Starts slot k's ability a (activeCommand: READY + a press) */
-function start(sim, m, k, a, R) {
+function start(sim, m, k, a, R, cmd) {
   const arena = sim.world.arena;
   const s = m.aux[k];
+  if (a.kind === ACT_KIND.HARPOON) { m.harpoon.want = true; return; }   // [C180] the host shoots it (harpoon.js stepHarpoons)
+  if (a.kind === ACT_KIND.BLINK) {   // [C180]
+    if (blink(sim, m, a, cmd, R)) s.cooldown = a.cooldown * slotCooldownFactor(m);
+    return;
+  }
   const fromY = feetOf(arena, m);
   if (a.kind === ACT_KIND.CLOAK) {
     m.cloak = a.duration; m.cloakSlot = k; m.cloakShots = m.stats.shots;
@@ -413,7 +653,7 @@ function start(sim, m, k, a, R) {
     sim.events.push(EV.CLOAK, m.index, 1, 0, m.x, fromY, m.z);
     return;
   }
-  let tx, tz, toY, dur, apex = 0;
+  let tx, tz, toY, dur, apex = 0, go = 0, tail = 0;
   if (a.kind === ACT_KIND.FLIGHT) {
     // along the torso to the crosshair point's horizontal distance - static world only (walls, obstacles, ground), so
     // the client's prediction (no monsters, other mechs late) picks the same landing as the host
@@ -427,12 +667,13 @@ function start(sim, m, k, a, R) {
     const hx = hitScratch.x - m.x, hz = hitScratch.z - m.z;
     const d = clamp(Math.sqrt(hx * hx + hz * hz), Math.min(R.flightMinRange, a.range), a.range);
     const ceil = ceilingAt(arena, m.x, m.z, fromY) - sim.rules.mech.height - R.ceilingMargin;
-    const top = Math.min(fromY + a.height, ceil);
+    // [C170] user 2026-12-20: at most maxClimbSpeed at the fastest point, where that takes it is the top (a roof too)
+    const top = Math.min(fromY + Math.min(a.height, R.flightClimbSpeed * R.flightClimb / CLIMB_PEAK), ceil);
     const L = resolveLanding(sim, m, m.x, m.z, m.x - Math.sin(yaw) * d, m.z - Math.cos(yaw) * d, top, R);
     tx = L.x; tz = L.z; toY = L.y;
-    apex = Math.max(0, Math.min(a.height, ceil - Math.max(fromY, toY)));
-    const dist = Math.sqrt((tx - m.x) * (tx - m.x) + (tz - m.z) * (tz - m.z));
-    dur = Math.max(R.flightMinDuration, dist / a.speed);
+    apex = Math.max(0, top - Math.max(fromY, toY));
+    planFlight(arena, sim.rules.mech.radius, m.x, m.z, fromY, tx, tz, toY, Math.max(fromY, toY) + apex, a.speed, R);   // [C170]
+    dur = plan.dur; go = plan.go; tail = plan.tail;
     m.speed = 0; m.strafeSpeed = 0;
   } else if (a.kind === ACT_KIND.HOP) {
     const L = resolveLanding(sim, m, m.x, m.z, m.x - Math.sin(m.legYaw) * a.range, m.z - Math.cos(m.legYaw) * a.range,
@@ -454,8 +695,9 @@ function start(sim, m, k, a, R) {
   m.actSlot = k; m.actT = 0; m.actDur = dur;
   m.actFromX = m.x; m.actFromZ = m.z; m.actFromY = fromY;
   m.actToX = tx; m.actToZ = tz; m.actToY = toY; m.actApex = apex;
+  m.actGo = go; m.actTail = tail;
   m.vy = 0; m.sprinting = false;
-  s.cooldown = a.cooldown;
+  s.cooldown = a.cooldown * slotCooldownFactor(m);   // [C180] x cooling legs (1 = none)
   const e = sim.events.push(EV.ACTIVE_START, m.index, k, a.kind, m.x, fromY, m.z);
   if (e) { e.u = tx; e.v = tz; }
 }
@@ -477,7 +719,7 @@ export function activeCommand(sim, m, cmd, dt) {
     if (s.cooldown > 0) { s.cooldown -= dt; if (s.cooldown <= TIMER_SNAP) s.cooldown = 0; }
     if (cmd[ABILITY_FLAGS[k]] !== true) continue;
     held |= 1 << k;
-    if (!(m.actHeld & (1 << k)) && activeStatus(R, m, k) === ACT_STATUS.READY) start(sim, m, k, a, R);
+    if (!(m.actHeld & (1 << k)) && activeStatus(R, m, k) === ACT_STATUS.READY) start(sim, m, k, a, R, cmd);
   }
   m.actHeld = held;
   if (m.cloak > 0) {
@@ -490,7 +732,7 @@ export function activeCommand(sim, m, cmd, dt) {
 function endCloak(sim, m, reason) {
   const R = sim.world.act;
   const a = activeOf(R, m, m.cloakSlot);
-  if (a && m.aux) m.aux[m.cloakSlot].cooldown = a.cooldown;
+  if (a && m.aux) m.aux[m.cloakSlot].cooldown = a.cooldown * slotCooldownFactor(m);   // [C180] x cooling legs (1 = none)
   m.cloak = 0; m.cloaked = false; m.revealed = false;
   sim.events.push(EV.CLOAK, m.index, 0, reason, m.x, feetOf(sim.world.arena, m), m.z);
 }
@@ -511,7 +753,9 @@ let lift = 0;   // collideMove: feet height a flight is lifted to over the tops 
 /**
  * Pushes the mech (feet at y) out of every obstacle taller than y + stepHeight and another team's barriers; true when
  * pushed (a wall stopped the move). FLIGHT (top = the flight's highest feet): an obstacle not taller than the top lifts
- * the mech over it (`lift`) instead - the jet clears what its arc clears.
+ * the mech over it (`lift`) instead - the jet clears what its arc clears. [C170] planFlight keeps the curve above every
+ * obstacle of the start; the lift is left for what came later (a structure built under the flight, a mech pushed aside)
+ * and stepActiveMove limits its speed.
  */
 function collideMove(sim, m, y, top, R) {
   const arena = sim.world.arena;
@@ -523,7 +767,7 @@ function collideMove(sim, m, y, top, R) {
   for (let i = 0; i < obs.length; i++) {
     const o = obs[i];
     if (o.maxY <= lim) continue;
-    if (o.maxY <= top) { if (o.maxY > lift && overlapsRect(m.x, m.z, r, o)) lift = o.maxY; continue; }
+    if (o.maxY <= top) { if (o.maxY > lift && overlapsRect(m.x, m.z, r - PATH_SKIN, o)) lift = o.maxY; continue; }
     if (pushCircleOutOfRect(m, r, o.minX, o.minZ, o.maxX, o.maxZ)) hit = true;
   }
   const bs = arena.barriers;
@@ -579,7 +823,7 @@ function collideBodies(sim, m, y, charge, R) {
 
 /**
  * Body step of a mech with a running move (instead of the legs; mech.js stepMechBody): position on the path at the move's
- * time, height (flight: RTS climb / cruise / descent; hop: parabola; charge: level), walls end it (the mech falls from
+ * time, height (flight: the curve above; hop: parabola; charge: level), walls end it (the mech falls from
  * there), a charge stops at its first enemy (mech.actHit, the host's stepActive deals the hit). Host and prediction.
  */
 export function stepActiveMove(sim, m, dt) {
@@ -590,18 +834,19 @@ export function stepActiveMove(sim, m, dt) {
   let t = m.actDur > 0 ? m.actT / m.actDur : 1;
   if (t >= 1 - TIMER_SNAP) t = 1;
   const kind = m.actMove;
+  const flight = kind === ACT_MOVE.FLIGHT;
   const prevFeet = feetOf(arena, m);
-  m.x = lerp(m.actFromX, m.actToX, t);
-  m.z = lerp(m.actFromZ, m.actToZ, t);
+  const way = flight && t < 1 ? flightWay(R, m) : t;
+  m.x = lerp(m.actFromX, m.actToX, way);
+  m.z = lerp(m.actFromZ, m.actToZ, way);
   let y = lerp(m.actFromY, m.actToY, t);
   let top = -Infinity;
   if (kind === ACT_MOVE.CHARGE) {
     y = supportAt(arena, m.x, m.z, prevFeet, R.stepHeight);   // the dash follows the ground (ramps, low tops)
     if (y < prevFeet - R.stepHeight) y = prevFeet;            // ... an edge: it runs on level and falls after the dash
-  } else if (kind === ACT_MOVE.FLIGHT) {
-    const u = clamp(Math.min(t, 1 - t) / R.climbShare, 0, 1);
-    y += m.actApex * u * u * (3 - 2 * u);   // smoothstep: climb, cruise, descent
-    top = Math.max(m.actFromY, m.actToY) + m.actApex;
+  } else if (flight) {
+    if (t < 1) y = flightFeet(R, m);
+    top = flightCruise(m);
   } else if (kind === ACT_MOVE.HOP) {
     y += 4 * m.actApex * t * (1 - t);
   }
@@ -612,13 +857,16 @@ export function stepActiveMove(sim, m, dt) {
   if (y < gy) y = gy;
   const sup = supportAt(arena, m.x, m.z, y, R.stepHeight);
   if (y < sup) y = sup;   // never sinks into a top it passes over
+  if (flight) {           // [C170] whatever lifts it or ends under it: the height never jumps
+    y = Math.max(gy, clamp(y, prevFeet - R.flightFallSpeed * dt, prevFeet + R.flightClimbSpeed * dt));
+  }
   m.alt = y - gy;
   if (m.alt < ALT_SNAP) m.alt = 0;
   if (hit) { endMove(sim, m, ACT_END.HIT, 0); return; }
   if (blocked) { endMove(sim, m, ACT_END.BLOCKED, 0); return; }
   if (t >= 1) {
-    const e = (kind === ACT_MOVE.FLIGHT ? 1 : 0);   // a flight lands with its descent speed (view: the landing shake)
-    endMove(sim, m, ACT_END.LANDED, e * (m.actApex > 0 ? m.actApex / (m.actDur * R.climbShare) : 0));
+    // a flight lands with the speed its fall really ends with (view: the landing shake, sound)
+    endMove(sim, m, ACT_END.LANDED, flight ? Math.min(R.flightFallSpeed, R.gravity * flightFall(R, m)) : 0);
   }
 }
 
@@ -702,9 +950,16 @@ function chargeHit(sim, m, R) {
  * + step, out of another team's light barriers ([C86 review] C68: the knocked mech could not walk out of one), inside the
  * arena square. island = [C107] also inside the round island's deep water edge (barriers.js clampToIsland; no-op on a
  * map without water). Shared by the C86 charge (island false: its behaviour unchanged) and the Monster Hunter leap
- * landing (monsters.js, island true, in steps of ARENA_DEFENSE.hunter.attacks.knockStep).
+ * landing (monsters.js, island true, in steps of ARENA_DEFENSE.hunter.attacks.knockStep). [C180] Damper legs take the
+ * throw away (knockShare; 1 = none) - not a monster's tentacles, which drag with the same function (o.pulledBy).
  */
 export function knockMech(sim, o, ux, uz, dist, step, island = false) {
+  const share = o.pulledBy >= 0 ? 1 : knockShare(o);
+  if (share > 0) moveBody(sim, o, ux, uz, dist * share, step, island);
+}
+
+/** [C180] The move of knockMech without any resistance (also the harpoon's pull, harpoon.js) */
+export function moveBody(sim, o, ux, uz, dist, step, island = false) {
   const arena = sim.world.arena;
   o.x += ux * dist; o.z += uz * dist;
   const r = sim.rules.mech.radius;
@@ -716,6 +971,23 @@ export function knockMech(sim, o, ux, uz, dist, step, island = false) {
   }
   const edge = arena.half - r;
   o.x = clamp(o.x, -edge, edge); o.z = clamp(o.z, -edge, edge);
+}
+
+/**
+ * [C166] Does mech o land softly after something threw it into the air (the Burrower's burst, monsters.js flingMech)?
+ * soft = prepared signature.softLanding { hoverLegs, abilities: [type] }: hover legs (def.hover once the mech entry carries
+ * it; until then def.pivotTurnFactor > 1, which only hover legs set - loadout convert.js, RTS JetPhoton mobility.strafe) or
+ * any part ability of a listed type (def.abilities.other: 'flight' = the jetpack torso; it need not be charged). Host only.
+ */
+export function landsSoftly(o, soft) {
+  const def = o.def;
+  if (!soft || !def) return false;
+  if (soft.hoverLegs && (def.hover === true || (def.hover === undefined && def.pivotTurnFactor > 1))) return true;
+  const list = def.abilities ? def.abilities.other : null;
+  const types = soft.abilities;
+  if (!list || types.length === 0) return false;
+  for (let i = 0; i < list.length; i++) if (types.includes(list[i].type)) return true;
+  return false;
 }
 
 /** knockMech: mech o (radius r) out of the obstacles taller than its feet + step and out of other teams' light barriers */
@@ -804,6 +1076,15 @@ export function activeBotCommand(sim, m, cmd, t, fleeing) {
         const yaw = m.legYaw + m.twist;
         press = (-Math.sin(yaw) * dx - Math.cos(yaw) * dz) / d >= R.botFlightCos;
       }
+    } else if (a.kind === ACT_KIND.HARPOON) {   // [C180] a target ahead of the torso within the range, not at arm's length
+      const B = sim.world.parts?.bots;
+      const yaw = m.legYaw + m.twist;
+      press = !!B && !fleeing && !!t && d > B.harpoonMin && d <= a.range
+        && (-Math.sin(yaw) * dx - Math.cos(yaw) * dz) / d >= B.harpoonCos;
+    } else if (a.kind === ACT_KIND.BLINK) {     // [C180] away on the run, or closer to a far target it walks to
+      const B = sim.world.parts?.bots;
+      const front = d > EPS ? (-Math.sin(m.legYaw) * dx - Math.cos(m.legYaw) * dz) / d : 0;
+      press = !!B && cmd.throttle > 0 && (fleeing || (!!t && d > a.range + B.blinkMin && front >= B.blinkCos));
     } else if (t && d > EPS) {
       const front = (-Math.sin(m.legYaw) * dx - Math.cos(m.legYaw) * dz) / d;
       if (a.kind === ACT_KIND.CHARGE) press = !fleeing && d >= R.botChargeMin && d <= a.range && front >= R.botChargeCos;
@@ -830,6 +1111,7 @@ export function hashActive(sim, add) {
     const A = R ? actDefOf(m.def, R) : NO_ACT;
     if (A === NO_ACT && m.alt === 0 && m.vy === 0 && m.actMove === ACT_MOVE.NONE) continue;
     add(i); add(m.alt); add(m.vy); add(m.actMove); add(m.actT); add(m.actHeld);
+    if (m.actMove === ACT_MOVE.FLIGHT) { add(m.actDur); add(m.actGo); add(m.actTail); }   // [C170] only in a flight
     add(m.cloak); add(m.cloaked ? 1 : 0); add(m.revealed ? 1 : 0);
     for (let k = 0; k < AUX_SLOTS; k++) if (A.slots[k] && m.aux) add(m.aux[k].cooldown);
   }

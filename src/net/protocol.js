@@ -20,6 +20,7 @@ import { SHOP_SLOT_COUNT } from '../sim/steelfrontShop.js';   // [C126] Steelfro
 import { STEELFRONT_NET as SF_NET } from '../config/steelfront.js';   // [C126] assembly cadence on the wire
 import { hasAux } from '../sim/auxWeapons.js';   // [C85] torso / legs slots in the mech section
 import { hasActive } from '../sim/activeAbilities.js';   // [C86] active abilities: slot cooldowns + the active section
+import { traitsOf } from '../sim/partMechanics.js';      // [C180] reactor torso: its heat in the own timers
 import { pinProgress } from '../sim/monsters.js';   // [C109] release progress of a knocked-down mech (Defense section)
 import { RZONE, STATUS_STEPS, zoneFlies } from '../sim/monsterSig.js';   // [C113] zone kinds of the FX part (import-free module)
 import { cycleOf } from '../sim/monsterPose.js';   // [C157] step cycle of a walking monster (v43)
@@ -59,6 +60,8 @@ ID_EVENT[EV.MECH_PINNED] = 1; ID_EVENT[EV.MECH_RELEASED] = 1;   // [C109] u = th
 ID_EVENT[EV.MONSTER_SIG] = 1;   // [C112] u = the monster's id (protocol v27)
 ID_EVENT[EV.MONSTER_FX] = 1;    // [C113] u = the monster's id (protocol v28)
 ID_EVENT[EV.SF_HIT] = 1;        // [C123] u = the structure's HP left (up to thousands: too big for i16 x eventPosScale; v30)
+ID_EVENT[EV.HARPOON] = 1;       // [C180] u = the held monster's id / vehicle index (protocol v45)
+const PROJ_STYLE_SHIFT = 4, PROJ_KIND_MASK = 15;   // [C180] v45: projectile byte = WEAPON_KIND (4 bits) | PROJ_STYLE << 4
 
 // [C107] protocol v23: the Defense section's lift byte (bit 0 = the bunker lift follows) carries bit 1 = Monster Hunter
 // attacks (every monster record then has i16 y + u8 attack index); Defense snapshots keep their size
@@ -503,6 +506,7 @@ function writeMech(w, sim, m, control) {
     w.u8(s.ammo); w.u16(Math.max(0, s.cooldown) * Q.timeScale); w.u8(s.burstLeft); w.u8(ago(sim.tick, s.firedTick));
   }
   writeActive(w, m);   // [C86] v22
+  writeParts(w, m);    // [C180] v45
   w.i32(m.deathTick);
   w.i8(m.killer);
   w.u8(ago(sim.tick, m.lastHitTick));
@@ -581,6 +585,7 @@ function readMech(r, m, tick) {
     s.firedTick = fx === NONE_U8 ? -1 : tick - fx;
   }
   readActive(r, m.act);   // [C86] v22
+  readParts(r, m.parts);  // [C180] v45
   m.deathTick = r.i32();
   m.killer = r.i8();
   const ha = r.u8();
@@ -599,7 +604,8 @@ function readMech(r, m, tick) {
 
 /**
  * [C86] Active section of a mech (protocol v22): u8 flags (X_*) | AIR: u16 alt cm, i16 vy cm/s | MOVE: u8 actMove,
- * u8 actSlot, u16 actT ms, u16 actDur ms, i32 x4 from / to x, z (cm), i16 x2 from / to feet y (cm), u16 apex cm |
+ * u8 actSlot, u16 actT ms, u16 actDur ms, i32 x4 from / to x, z (cm), i16 x2 from / to feet y (cm), u16 apex cm,
+ * u16 actGo ms, u16 actTail ms ([C170] v44: a flight's waits at obstacles; 0 for a hop / charge) |
  * CLOAK: u16 cloak ms, u8 cloakSlot. A mech on the ground with nothing running = 1 byte. Its own section instead of
  * mech extras (13 x i32 for every mech every snapshot): the move fields travel only while a move runs.
  */
@@ -621,6 +627,7 @@ function writeActive(w, m) {
     w.u16(m.actT * Q.timeScale); w.u16(m.actDur * Q.timeScale);
     w.i32(posQ(m.actFromX)); w.i32(posQ(m.actFromZ)); w.i32(posQ(m.actToX)); w.i32(posQ(m.actToZ));
     w.i16(m.actFromY * A); w.i16(m.actToY * A); w.u16(m.actApex * A);
+    w.u16(m.actGo * Q.timeScale); w.u16(m.actTail * Q.timeScale);   // [C170]
   }
   if (cloak) { w.u16(m.cloak * Q.timeScale); w.u8(m.cloakSlot < 0 ? NONE_U8 : m.cloakSlot); }
 }
@@ -629,6 +636,7 @@ function readActive(r, a) {
   const f = r.u8();
   const A = Q.altScale;
   a.alt = 0; a.vy = 0; a.actMove = 0; a.actSlot = -1; a.actT = 0; a.actDur = 0; a.cloak = 0; a.cloakSlot = -1;
+  a.actGo = 0; a.actTail = 0;
   a.cloaked = (f & X_CLOAKED) !== 0;
   a.revealed = (f & X_REVEALED) !== 0;
   a.actHeld = ((f & X_HELD1) !== 0 ? 1 : 0) | ((f & X_HELD2) !== 0 ? 2 : 0);
@@ -641,6 +649,7 @@ function readActive(r, a) {
     a.actFromX = r.i32() / Q.posScale; a.actFromZ = r.i32() / Q.posScale;
     a.actToX = r.i32() / Q.posScale; a.actToZ = r.i32() / Q.posScale;
     a.actFromY = r.i16() / A; a.actToY = r.i16() / A; a.actApex = r.u16() / A;
+    a.actGo = r.u16() / Q.timeScale; a.actTail = r.u16() / Q.timeScale;   // [C170]
   }
   if (f & X_CLOAK) {
     a.cloak = r.u16() / Q.timeScale;
@@ -659,8 +668,68 @@ export function applyActive(src, dst) {
   dst.actMove = a.actMove; dst.actSlot = a.actSlot; dst.actT = a.actT; dst.actDur = a.actDur;
   dst.actFromX = a.actFromX; dst.actFromZ = a.actFromZ; dst.actToX = a.actToX; dst.actToZ = a.actToZ;
   dst.actFromY = a.actFromY; dst.actToY = a.actToY; dst.actApex = a.actApex;
+  dst.actGo = a.actGo; dst.actTail = a.actTail;   // [C170]
   dst.actHeld = a.actHeld; dst.actHit = -1;
   dst.cloak = a.cloak; dst.cloakSlot = a.cloakSlot; dst.cloaked = a.cloaked; dst.revealed = a.revealed;
+}
+
+/**
+ * [C180] New parts of a mech (protocol v45): u8 flags (P_*) | HEAT: u8 reactor heat x 255 | RAMP: per mount (2) u8 beam ramp x 255 |
+ * HARPOON: u8 phase | target kind << 2, u32 target id (mech index / monster id / vehicle index; 0xffffffff none), u16 ms in the
+ * phase, i16 x, y, z of the tip (dm). A mech without such a part running = 1 byte. BARREL bits = the next muzzle of arm 0 / 1.
+ */
+const P_HEAT = 1, P_RAMP = 2, P_HARPOON = 4, P_BARREL0 = 8, P_BARREL1 = 16, P_ALL = 31;
+const PART_STEPS = 255;
+const PART_MOUNTS = 2;
+const HARPOON_KIND_SHIFT = 2, HARPOON_PHASE_MASK = 3;
+const NO_ID = 0xffffffff;
+
+function writeParts(w, m) {
+  const h = m.harpoon, ramp = m.beamRamp;
+  const heat = m.reactorHeat > 0, ramps = ramp.length > 0 && (ramp[0] > 0 || ramp[1] > 0), hook = h.phase !== 0;
+  w.u8((heat ? P_HEAT : 0) | (ramps ? P_RAMP : 0) | (hook ? P_HARPOON : 0) | (m.arms[0]?.barrel > 0 ? P_BARREL0 : 0)
+    | (m.arms[1]?.barrel > 0 ? P_BARREL1 : 0));
+  if (heat) w.u8(Math.max(1, Math.round(m.reactorHeat * PART_STEPS)));
+  if (ramps) for (let k = 0; k < PART_MOUNTS; k++) w.u8(Math.ceil((ramp[k] ?? 0) * PART_STEPS));
+  if (!hook) return;
+  w.u8(h.phase | (h.targetKind << HARPOON_KIND_SHIFT));
+  w.u32(h.targetId >= 0 ? h.targetId : NO_ID);
+  w.u16(h.t * Q.timeScale);
+  const S = Q.eventPosScale;
+  w.i16(h.x * S); w.i16(h.y * S); w.i16(h.z * S);
+}
+
+function readParts(r, p) {
+  const f = r.u8();
+  if (f > P_ALL) { r.ok = false; return; }
+  p.reactorHeat = f & P_HEAT ? r.u8() / PART_STEPS : 0;
+  for (let k = 0; k < PART_MOUNTS; k++) p.beamRamp[k] = f & P_RAMP ? r.u8() / PART_STEPS : 0;
+  p.barrel[0] = f & P_BARREL0 ? 1 : 0; p.barrel[1] = f & P_BARREL1 ? 1 : 0;
+  const h = p.harpoon;
+  h.phase = 0; h.targetKind = 0; h.targetId = -1; h.t = 0;
+  if (!(f & P_HARPOON)) return;
+  const b = r.u8();
+  h.phase = b & HARPOON_PHASE_MASK; h.targetKind = b >> HARPOON_KIND_SHIFT;
+  const id = r.u32();
+  h.targetId = id === NO_ID ? -1 : id;
+  h.t = r.u16() / Q.timeScale;
+  const S = Q.eventPosScale;
+  h.x = r.i16() / S; h.y = r.i16() / S; h.z = r.i16() / S;
+}
+
+/** [C180] Decoded new-part state of a snapshot mech (preallocated) */
+const createPartState = () => ({ reactorHeat: 0, beamRamp: new Float64Array(PART_MOUNTS), barrel: new Uint8Array(PART_MOUNTS),
+  harpoon: { phase: 0, targetKind: 0, targetId: -1, t: 0, x: 0, y: 0, z: 0 } });
+
+/** [C180] Writes a decoded snapshot mech's new-part state into a simulation mech (NetMirror: every mech; ClientPredictor: its own) */
+export function applyParts(src, dst) {
+  const p = src.parts;
+  dst.reactorHeat = p.reactorHeat;
+  for (let k = 0; k < dst.beamRamp.length && k < PART_MOUNTS; k++) dst.beamRamp[k] = p.beamRamp[k];
+  for (let k = 0; k < dst.arms.length && k < PART_MOUNTS; k++) dst.arms[k].barrel = p.barrel[k];
+  const h = dst.harpoon, s = p.harpoon;
+  h.phase = s.phase; h.targetKind = s.targetKind; h.targetId = s.targetId; h.t = s.t; h.want = false;
+  if (s.phase !== 0) { h.x = s.x; h.y = s.y; h.z = s.z; }
 }
 
 /** Writes a decoded snapshot mech's extra fields (NET_QUANT.mechExtraFields) into a simulation mech */
@@ -718,7 +787,8 @@ export function createSnapshot() {
       shieldUp: new Float64Array(S.maxMounts),   // [C108] shield raise per mount (armShieldCount of them)
       auxCount: 0, aux: makeAuxSlots(S.maxAuxSlots),   // [C85] torso / legs slots (applyAuxSlots)
       act: { alt: 0, vy: 0, actMove: 0, actSlot: -1, actT: 0, actDur: 0, actFromX: 0, actFromZ: 0, actToX: 0, actToZ: 0,
-        actFromY: 0, actToY: 0, actApex: 0, actHeld: 0, cloak: 0, cloakSlot: -1, cloaked: false, revealed: false },   // [C86]
+        actFromY: 0, actToY: 0, actApex: 0, actGo: 0, actTail: 0, actHeld: 0, cloak: 0, cloakSlot: -1, cloaked: false, revealed: false },   // [C86]
+      parts: createPartState(),   // [C180]
       deathTick: -1, killer: -1, lastHitTick: -1, extraCount: 0, extras: new Float64Array(S.maxExtras),
       stats: { shots: 0, hits: 0, kills: 0, damageTaken: 0, damageDealt: 0, partsDestroyed: 0,
         targetsDestroyed: 0, partsLegs: 0, partsTorso: 0, partsArm: 0, partsLost: 0 },   // [C15], [C33] partsLost
@@ -726,7 +796,7 @@ export function createSnapshot() {
   }
   const projectiles = [];
   for (let i = 0; i < S.maxSnapshotProjectiles; i++) {
-    projectiles.push({ id: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, kind: 0, owner: -1, team: 0, life: 0 });
+    projectiles.push({ id: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, kind: 0, style: 0, owner: -1, team: 0, life: 0 });   // [C180] style
   }
   const events = [];
   for (let i = 0; i < S.maxSnapshotEvents; i++) {
@@ -736,7 +806,8 @@ export function createSnapshot() {
     round: 0, roundSeed: 0, tick: 0, phase: 0, result: 0, winnerTeam: -1, endTimer: 0, yourMech: -1, ackCmdTick: 0, echoStamp: 0,
     holdMs: 0,
     mechCount: 0, mechs,
-    ownTimers: { count: 0, heat: 0, energy: new Float64Array(ENERGY_SHARES), cooldown: new Float64Array(S.maxArms),
+    ownTimers: { count: 0, heat: 0, auraRate: 0, reactorHeat: 0, reactorIdle: 0,   // [C180] v45: aura, reactor
+      energy: new Float64Array(ENERGY_SHARES), cooldown: new Float64Array(S.maxArms),
       reloadTimer: new Float64Array(S.maxArms), raise: new Float64Array(S.maxArms), raiseIdle: new Float64Array(S.maxArms),
       swingTimer: new Float64Array(S.maxArms),
       refillWait: new Float64Array(S.maxArms), refillTimer: new Float64Array(S.maxArms) },   // [C54] v13
@@ -1189,7 +1260,7 @@ export function encodeSnapshot(w, sim, client, controls, events, round, phaseOve
     w.u16(p.id & 0xffff);
     w.i16(p.x * Q.projPosScale); w.i16(p.y * Q.projPosScale); w.i16(p.z * Q.projPosScale);
     w.i16(p.vx * Q.projVelScale); w.i16(p.vy * Q.projVelScale); w.i16(p.vz * Q.projVelScale);
-    w.u8(p.kind); w.i8(p.owner); w.i8(p.team);
+    w.u8(p.kind | (p.style << PROJ_STYLE_SHIFT)); w.i8(p.owner); w.i8(p.team);   // [C180] v45: + the look in the high bits
     w.u16(Math.max(0, p.life) * Q.timeScale);
   }
   if (sim.defense && sim.monsters) {   // [C105] Monster Hunter too (no building: sim.core null, writeDefense)
@@ -1768,7 +1839,8 @@ function readDefense(r, d, tick) {
  * at 30 Hz) reaches cooldown 0 exactly on a tick, where only floating-point noise decides "fire now or next tick";
  * the wire's ms rounding of the timers (and the 1/1000 of the energy split behind the fire rate factor) flipped that
  * and moved predicted shots by a tick. 0 arms = spectator.
- *   u8 arms | (arms > 0) f64 heat | f64 energy shield, weapons, move |
+ *   u8 arms | (arms > 0) f64 heat | f64 energy shield, weapons, move | u8 boosted | (1) f64 auraRate, reactorHeat,
+ *   reactorIdle (v45, C180) |
  *   arms x (f64 cooldown, f64 reloadTimer, f64 raise, f64 raiseIdle, f64 swingTimer,   (v5: arm raise, C13)
  *           f64 refillWait, f64 refillTimer)                                            (v13: magazine refill, C54)
  */
@@ -1778,6 +1850,10 @@ function writeOwnTimers(w, m) {
   if (n === 0) return;
   w.f64(m.heat);
   w.f64(m.energy.shield); w.f64(m.energy.weapons); w.f64(m.energy.move);
+  // [C180] v45: the fire rate of aura and reactor: u8 0 = none of them, 1 = the three numbers follow
+  const boosted = m.auraRate > 0 || traitsOf(m.def).reactor !== null;
+  w.u8(boosted ? 1 : 0);
+  if (boosted) { w.f64(m.auraRate); w.f64(m.reactorHeat); w.f64(m.reactorIdle); }
   for (let i = 0; i < n; i++) {
     const a = m.arms[i];
     w.f64(a.cooldown); w.f64(a.reloadTimer); w.f64(a.raise); w.f64(a.raiseIdle); w.f64(a.swingTimer);
@@ -1794,6 +1870,9 @@ function readOwnTimers(r, o) {
   if (!Number.isFinite(o.heat)) return false;
   o.energy[0] = r.f64(); o.energy[1] = r.f64(); o.energy[2] = r.f64();
   for (let i = 0; i < ENERGY_SHARES; i++) if (!(o.energy[i] >= 0 && o.energy[i] <= 1)) return false;   // NaN too
+  o.auraRate = 0; o.reactorHeat = 0; o.reactorIdle = 0;
+  if (r.u8() === 1) { o.auraRate = r.f64(); o.reactorHeat = r.f64(); o.reactorIdle = r.f64(); }   // [C180] v45
+  if (!(o.auraRate >= 0 && o.auraRate <= 1) || !(o.reactorHeat >= 0 && o.reactorHeat <= 1) || !(o.reactorIdle >= 0)) return false;
   for (let i = 0; i < n; i++) {
     const c = r.f64(), t = r.f64(), ra = r.f64(), ri = r.f64(), sw = r.f64();
     const fw = r.f64(), ft = r.f64();   // [C54] refill delay / step left
@@ -1875,7 +1954,9 @@ export function decodeSnapshot(r, snap) {
     p.id = r.u16();
     p.x = r.i16() / Q.projPosScale; p.y = r.i16() / Q.projPosScale; p.z = r.i16() / Q.projPosScale;
     p.vx = r.i16() / Q.projVelScale; p.vy = r.i16() / Q.projVelScale; p.vz = r.i16() / Q.projVelScale;
-    p.kind = r.u8(); p.owner = r.i8(); p.team = r.i8();
+    const ks = r.u8();
+    p.kind = ks & PROJ_KIND_MASK; p.style = ks >> PROJ_STYLE_SHIFT;   // [C180] v45
+    p.owner = r.i8(); p.team = r.i8();
     p.life = r.u16() / Q.timeScale;
   }
   const hasDefense = r.u8();

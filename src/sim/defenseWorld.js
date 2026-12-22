@@ -177,6 +177,15 @@ function prepareSignature(id, g) {
     // burrow (radius / damage / falloff / knockback in atk)
     digSeconds: nonNeg(g.digSeconds), underSpeed: burrow ? need(g.underSpeed, `${name}.underSpeed`) : nonNeg(g.underSpeed),
     maxUnderSeconds: nonNeg(g.maxUnderSeconds), warnSeconds: nonNeg(g.warnSeconds), surfaceSeconds: nonNeg(g.surfaceSeconds),
+    // [C166] the dig: digCrouch = share of digSeconds it crouches and scrapes before its head goes in; digSlide = x its radius
+    // it glides ahead while it goes under. The burst: launchHeight = m a mech in the middle of the circle flies up (less
+    // to the edge, as the damage), landDamage = its fall's damage (x tier x wave x difficulty as the burst, x the same
+    // share); softLanding = what lands without it ('hoverLegs', or an ability type of a part: 'flight' = the jetpack).
+    // Arrival (type.arrival 'burrow'): arrivalSeconds = longest s from its spawn to the burst, arrivalSpread = m: mechs
+    // within this of one another count as one group (it comes up in the middle of the largest group)
+    digCrouch: share01(g.digCrouch, 0), digSlide: nonNeg(g.digSlide),
+    launchHeight: nonNeg(g.launchHeight), landDamage: nonNeg(g.landDamage), softLanding: prepareSoftLanding(g.softLanding),
+    arrivalSeconds: nonNeg(g.arrivalSeconds), arrivalSpread: nonNeg(g.arrivalSpread),
     // dive
     hpShare: dive ? need(g.hpShare, `${name}.hpShare`) : nonNeg(g.hpShare), runSpeed: nonNeg(g.runSpeed),
     maxRunSeconds: nonNeg(g.maxRunSeconds), sinkSeconds: nonNeg(g.sinkSeconds), underSeconds: nonNeg(g.underSeconds),
@@ -191,6 +200,24 @@ function prepareSignature(id, g) {
     atk,
     atkSide: { ...atk, pin: false },
   };
+}
+
+/** [C166] How a Monster Hunter type comes into a wave (data monsters.<id>.arrival; missing = EMERGE) */
+export const ARRIVAL = Object.freeze({ EMERGE: 0, BURROW: 1 });
+const SOFT_HOVER_LEGS = 'hoverLegs';
+
+/**
+ * [C166] signature.softLanding: a list of 'hoverLegs' and ability types of the parts (e.g. 'flight' = the jetpack torso; a
+ * future part with { type: 'hover' } counts once its type is listed) -> { hoverLegs, abilities: [type] }
+ */
+function prepareSoftLanding(list) {
+  const out = { hoverLegs: false, abilities: [] };
+  if (!Array.isArray(list)) return out;
+  for (const s of list) {
+    if (typeof s !== 'string' || s.length === 0) continue;
+    if (s === SOFT_HOVER_LEGS) out.hoverLegs = true; else if (!out.abilities.includes(s)) out.abilities.push(s);
+  }
+  return out;
 }
 
 /** [C113] Ranged signature kinds by data name (rangedSignature.kind) */
@@ -310,6 +337,7 @@ function prepareMonster(id, index, t, R, weakMul) {
     aggroLose: Math.max(aggroRange, nonNeg(t.aggroLose)),
     heavy: t.heavy === true,            // pushes mechs aside (mech.js collideBody) instead of being pushed
     boss: t.boss === true,
+    dyingSeconds: nonNeg(t.dyingSeconds),   // [C162] its own dying time (0 = the rules': dyingSecondsOf in monsters.js)
     attack: {
       kind,
       ranged,
@@ -344,6 +372,11 @@ function prepareMonster(id, index, t, R, weakMul) {
   type.leap = hunt ? hunt.list.findIndex((a) => a.hunt === HUNT_ATTACK.LEAP) : -1;   // first leap (burst), -1 none
   // [C112] signature move (Monster Hunter types only; null = none or a Defense type)
   type.sig = type.hunt ? prepareSignature(id, t.signature) : null;
+  // [C166] arrival 'burrow': it digs in at its emerge point at once and comes up among the mechs (needs a burrow signature)
+  if (t.arrival !== undefined && t.arrival !== 'emerge' && t.arrival !== 'burrow') {
+    throw new Error(`defense: monsters.${id}.arrival must be emerge or burrow`);
+  }
+  type.arrival = t.arrival === 'burrow' && type.sig && type.sig.kind === SIG_KIND.BURROW ? ARRIVAL.BURROW : ARRIVAL.EMERGE;
   // [C113] ranged signature (hung on the attack it replaces: attack.rsig; null = none or a Defense type)
   type.rsig = type.hunt ? prepareRangedSignature(id, t.rangedSignature, type.attacks, type.radius, R) : null;
   // [C157] the pose its weak spots move with (monsterPose.js; null = they stay in the rest pose) and how far they get in it

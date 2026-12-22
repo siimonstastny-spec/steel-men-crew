@@ -20,7 +20,7 @@ import { PROFILE, PROFILE_TRANSFER, SETTINGS_DEFAULTS, GRAPHICS, CONTROLS_DEFAUL
   CONTROLS_SETTINGS_VERSION, CONTROLS_MIGRATIONS, CROSSHAIRS, CROSSHAIR_COLORS, ANNOUNCER_VOICES } from '../config.js';   // [C38] [C59] voices
 import { LOADOUT_SLOTS, PROGRESS_DEFAULTS, PROGRESS_LIMITS } from '../config/loadout.js';   // [C6] player progress (until config.js re-exports it)
 import { PILOT_DEFAULTS, PILOT_ERROR, PILOT_LIMITS } from '../config/pilots.js';               // [C14] pilots (until config.js re-exports it)
-import { cleanCosmeticsShape, cleanCosmeticsState } from '../cosmetics/shape.js';             // [C18] cosmetics (shape only)
+import { cleanCosmeticsShape, cleanCosmeticsState, currentCosmeticSlot } from '../cosmetics/shape.js';   // [C18] cosmetics (shape only); [C177] slot rename
 import { RANDOM_ARENA } from '../sim/match.js';                                             // [C29a] map choice "random"
 import { cleanAchievementsState, mergeAchievementsState, withoutRemovedAchievements } from '../achievements/state.js';   // [C33] achievements (shape, transfer merge); [C90] migration
 import { PORTRAIT_ERROR } from '../config/portraits.js';                                    // [C87] pilot portrait (until config.js re-exports it)
@@ -182,7 +182,9 @@ function cleanLoadoutRecord(d) {
   const out = { faction };
   for (const s of LOADOUT_SLOTS) out[s] = d[s];
   if (typeof d.name === 'string' && P.namePattern.test(d.name) && d.name.trim()) out.name = d.name.trim();
-  const cosmetics = cleanCosmeticsShape(d.cosmetics);   // [C18] nothing worn = no key
+  // [C18] nothing worn = no key; [C177] also migrates the old slot keys head / headSkin -> headSet / makeup (profile load and
+  // transfer import both pass here: cleanPilots -> cleanProgress -> cleanLoadoutRecord)
+  const cosmetics = cleanCosmeticsShape(d.cosmetics);
   if (cosmetics) out.cosmetics = cosmetics;
   return out;
 }
@@ -749,6 +751,23 @@ function alignHunterRecord(pilots, clean) {
 }
 
 /**
+ * [C177] Copy of a transferred loadout record whose cosmetics have the old slot keys renamed (COSMETIC_SLOT_RENAMES via
+ * currentCosmeticSlot: head -> headSet, headSkin -> makeup), the way cleanCosmeticsShape migrates them: only for the "did
+ * cleaning change anything" check of prepareTransfer. An old key whose new key is present too stays (the cleaning drops one of
+ * them: still a change, refused - no build ever wrote both).
+ */
+function withRenamedCosmeticSlots(loadout) {
+  if (!isObject(loadout) || !isObject(loadout.cosmetics)) return loadout;
+  const cos = loadout.cosmetics;
+  const out = {};
+  for (const key of Object.keys(cos)) {
+    const slot = currentCosmeticSlot(key);
+    out[slot !== key && Object.hasOwn(cos, slot) ? key : slot] = cos[key];
+  }
+  return { ...loadout, cosmetics: out };
+}
+
+/**
  * [C90] Copy of transferred data without what profile version 2 dropped on purpose: progress.missions / progress.tier of every
  * pilot (LEGACY_PROGRESS_KEYS) and the unlocks of the removed mission achievements. Only for the "did cleaning change anything"
  * check of prepareTransfer: a version 1 code (made before C90) still imports - the parts, credits, XP and the rest must match.
@@ -760,6 +779,9 @@ function legacyAligned(k, value) {
     if (!isObject(pilot) || !isObject(pilot.progress)) return pilot;
     const progress = { ...pilot.progress };
     for (const key of LEGACY_PROGRESS_KEYS) delete progress[key];
+    // [C177] a code made before the slot rename (cosmetics { head, headSkin }) is not "changed" either
+    if (isObject(progress.active)) progress.active = withRenamedCosmeticSlots(progress.active);
+    if (Array.isArray(progress.slots)) progress.slots = progress.slots.map(withRenamedCosmeticSlots);
     return { ...pilot, progress };
   };
   return { ...value, slots: value.slots.map(strip) };

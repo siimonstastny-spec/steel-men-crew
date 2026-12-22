@@ -40,8 +40,12 @@ export function movesOf(type, def, R) {
   } else if (g && g.kind === SIG_KIND.TWIN_HEADS) {
     list.push({ name: 'second head', steps: [{ state: S.WALK, atk: -1, sig: SIG.HEADS_WIND, sec: g.windup }, { state: S.WALK, atk: -1, sig: SIG.HEADS_BITE, sec: g.strikeSeconds }] });
   } else if (g && g.kind === SIG_KIND.BURROW) {
-    list.push({ name: 'burrow', steps: [{ ...B, sig: SIG.BURROW_DIG, sec: g.digSeconds, y: (k) => -H * k }, { ...B, sig: SIG.BURROW_UNDER, sec: 0.4, y: () => -H },
-      { ...B, sig: SIG.BURROW_SURFACE, sec: g.surfaceSeconds }, { state: S.RECOVER, atk: -1, sec: g.recover }] });
+    // [C166] depth as monsters.js stepDig / stepRise: crouch (digCrouch) at the ground, then down by digEase; up by riseEase
+    const SG = R.hunter.signatures, D = H + SG.hideMargin;
+    const dive = (k) => (g.digCrouch < 1 ? Math.max(0, (k - g.digCrouch) / (1 - g.digCrouch)) : 0);
+    list.push({ name: 'burrow', steps: [{ ...B, sig: SIG.BURROW_DIG, sec: g.digSeconds, y: (k) => -D * Math.pow(dive(k), SG.digEase) },
+      { ...B, sig: SIG.BURROW_UNDER, sec: 0.4, y: () => -D },
+      { ...B, sig: SIG.BURROW_SURFACE, sec: g.surfaceSeconds, y: (k) => -D * Math.pow(1 - k, SG.riseEase) }, { state: S.RECOVER, atk: -1, sec: g.recover }] });
   } else if (g && g.kind === SIG_KIND.DIVE) {
     list.push({ name: 'dive', steps: [{ ...B, sig: SIG.DIVE_RUN, sec: 1.5, speed: g.runSpeed }, { ...B, sig: SIG.DIVE_SINK, sec: g.sinkSeconds, y: (k) => -H * k },
       { state: S.EMERGE, atk: -1, sec: def.hunter.emergeSeconds, y: (k) => -def.hunter.emergeDepth * H * (1 - k) }] });

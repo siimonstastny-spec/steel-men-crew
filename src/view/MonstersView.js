@@ -53,16 +53,20 @@
 
 import * as THREE from 'three';
 import { clamp, lerp, lerpAngle, DEG_TO_RAD } from '../sim/math.js';
-import { MONSTER_STATE, pinJitter } from '../sim/monsters.js';
+import { MONSTER_STATE, pinJitter, dyingSecondsOf } from '../sim/monsters.js';
 import { HUNT_ATTACK } from '../sim/defenseWorld.js';   // [C107] which Monster Hunter attack (leap / bite poses)
 import { createPoseState, stepPose, stateShare, attackOf, bodyMove, limbCarry, gaitBody, mixGait, mix3, smooth,
   attackWeights, leapWeight, chewShare, playMove, moveBody, chewOf } from '../sim/monsterPose.js';   // [C157]
-import { MOVE, MOVE_EXTRA, EX, playing, compileMoves, addMoves, sampleTrack } from '../sim/monsterMoves.js';   // [C158] its own moves
+import { MOVE, MOVE_EXTRA, EX, playing, compileMoves, addMoves, sampleTrack, hasHop } from '../sim/monsterMoves.js';   // [C158] its own moves
+import { hopFree } from '../sim/monsterQuad.js';   // [C162]
 import { MonsterDeath, compileCorpse } from './monsterDeath.js';   // [C158] lying down on the ground
+import { MonsterChains, compileChains } from './monsterChains.js';   // [C162] chains hanging from the fists
 import { EV, EV_FLAG } from '../sim/events.js';
 import { weakSpotCenter } from '../sim/raycast.js';   // [C61] debug balls of the weak spots (same centre as the hit test)
 import { insideWater } from '../sim/barriers.js';     // [C132] a giant dying in the water (splash, bubbles, pool on the surface)
 import { DEFENSE_VIEW, GRAPHICS, MAP_WATER } from '../config.js';
+import { MAP_PLANETS, MAP_SETTINGS } from '../config.js';           // [C166] the map's ground colour for the burrower's clods
+import { resolveMapEnvironment } from './assets/mapLayout.js';
 import { FLUID_KIND } from './EffectsView.js';         // [C132] fluid kinds of data view.fluid.kind
 import { getRenderSettings } from '../core/Graphics.js';
 import { MONSTER_SHAPES, MONSTER_SHAPE_FALLBACK, MONSTER_BONES, MONSTER_ROLES } from './assets/monsterShapes.js';
@@ -110,6 +114,7 @@ const _hp = { lift: 0, tilt: 0, fwd: 0 };  // [C107] huntPose result
 const _lim = { mode: 0, low: 0, free: 0, tuck: 0, splay: 0, tilt: 0, leaps: false };   // [C153] limbState result (MonsterGait.solve)
 const _wt = { w: 0, a: 0 };                // [C157] attackWeights result
 const _ex = new Float64Array(MOVE_EXTRA.length);   // [C158] low, fwd, limp, spread of the moves played
+const _hop = new Float64Array(MOVE_EXTRA.length), _hopPose = new Float64Array(BONES);   // [C162] the same, known before its pose
 const _jit = { yaw: 0, pitch: 0 };        // [C109] pinJitter result (head nod of a holding monster)
 // [C132] bones that twitch in a giant's death (legs, arms, jaw, tail); each its own rhythm
 const TWITCH_BONES = ['legL', 'legR', 'legBL', 'legBR', 'shinL', 'shinR', 'shinBL', 'shinBR', 'armL', 'armR', 'jaw', 'tail',
@@ -386,9 +391,10 @@ export class MonstersView {
    * @param {THREE.Scene} scene
    * @param {object} sim   ArenaSim with sim.monsters / sim.world.defense (or a stand-in with the same fields: dev page)
    * @param {{ cfg?: object, effects?: object, rng?: object }} [opts]  cfg = DEFENSE_VIEW, effects = EffectsView (death /
-   *   hit particles; null = none), rng = the view's PRNG (sim/Rng.js; never the simulation's)
+   *   hit particles; null = none), rng = the view's PRNG (sim/Rng.js; never the simulation's); [C162] shapes = the families
+   *   (a dev page: candidates of monsterShapesNext.js among them)
    */
-  constructor(scene, sim, { cfg = DEFENSE_VIEW, effects = null, rng = null } = {}) {
+  constructor(scene, sim, { cfg = DEFENSE_VIEW, effects = null, rng = null, shapes = MONSTER_SHAPES } = {}) {
     this.scene = scene;
     this.sim = sim;
     this.cfg = cfg;
@@ -409,9 +415,9 @@ export class MonstersView {
     this.families = new Map();    // family name -> compiled family
     const famCount = new Map();   // compiled family -> per batch piece count (capacity planning)
     this.typeFam = def.types.map((t) => {
-      const name = MONSTER_SHAPES[t.view?.family] ? t.view.family : MONSTER_SHAPE_FALLBACK;
+      const name = shapes[t.view?.family] ? t.view.family : MONSTER_SHAPE_FALLBACK;
       let fam = this.families.get(name);
-      if (!fam) { fam = this.compileFamily(MONSTER_SHAPES[name], ballDetail); this.families.set(name, fam); famCount.set(fam, fam.batchCount); }
+      if (!fam) { fam = this.compileFamily(shapes[name], ballDetail); this.families.set(name, fam); famCount.set(fam, fam.batchCount); }
       return fam;
     });
     // per batch: the most pieces any used family puts into it x the pool
@@ -450,9 +456,9 @@ export class MonstersView {
       return { color: new THREE.Color(f.color), kind: FLUID_KIND[f.kind] ?? FLUID_KIND.blood,
         glow: clamp(Number(f.glow) || 0, 0, 1) };
     });
-    // [C132] dying time per type: the Monster Hunter giants their own (ARENA_DEFENSE.hunter.dyingSeconds)
+    // [C132], [C162] dying time per type: the simulation's
     const R = sim.rules?.defense;
-    this.dyingSec = def.types.map((t) => Math.max(1e-3, (t.hunt ? R?.hunter?.dyingSeconds : null) ?? R?.dyingSeconds ?? 1));
+    this.dyingSec = def.types.map((t) => Math.max(1e-3, (R ? dyingSecondsOf(R, t) : 0) || 1));
     this.width = def.types.map((t, i) => {
       const h = Math.max(1e-3, t.height);
       return clamp(t.radius / h / this.typeFam[i].footprint, cfg.widthMin, cfg.widthMax);
@@ -471,15 +477,16 @@ export class MonstersView {
     this.gait = null;                                      // [C153] MonsterGait, made with the first jointed family
     this.curl = null;                                      // [C156] MonsterCurl, made with the first family that curls up
     this.corpse = null;                                    // [C158] MonsterDeath, made with the first family that lies down
+    this.chains = null;                                    // [C162] MonsterChains, made with the first family that has some
     const wanted = new Map();                              // family name -> type indices
     def.types.forEach((t, i) => {
-      const name = MONSTER_SHAPES[t.view?.family] ? t.view.family : MONSTER_SHAPE_FALLBACK;
-      if (!MONSTER_SHAPES[name].model) return;
+      const name = shapes[t.view?.family] ? t.view.family : MONSTER_SHAPE_FALLBACK;
+      if (!shapes[name].model) return;
       if (!wanted.has(name)) wanted.set(name, []);
       wanted.get(name).push(i);
     });
     for (const [name, typeIdx] of wanted) {
-      const shape = MONSTER_SHAPES[name];
+      const shape = shapes[name];
       this.models.load(shape.model.file).then((model) => {
         if (!model || this.disposed) return;
         const mf = this.compileModelFamily(shape, model);
@@ -539,20 +546,21 @@ export class MonstersView {
     this.sigView = this.hv?.sig && def.types.some((t) => !!t.sig) ? new HunterSigView(scene, sim, effects, rng) : null;
     // [C113] ranged signatures' effects (a type with rangedSignature data; null otherwise - nothing changes)
     this.rangedView = this.hv?.ranged && sim.monsters?.fx && def.types.some((t) => !!t.rsig)
-      ? new HunterRangedView(scene, sim, effects) : null;
+      ? new HunterRangedView(scene, sim, effects, this) : null;
 
     // per pool slot animation state
     this.animId = new Int32Array(capacity);
     // [C157] pose states of the monsters the simulation does not step (a type without weak spots, a dev page's stand-in)
     this.ownPose = Array.from({ length: capacity }, createPoseState);
     // ... and the pose at the drawn moment (poseNow); back = s the drawn moment lies before the last tick
-    this.now = { walk: 0, go: 0, c: 0, tremble: 0, sway: 0, phase: 0, dip: 0, grow: 1, q: 0, phi: 0, open: false, calm: false, since: -1, y: 0, holdT: -1, freeT: 0,
+    this.now = { walk: 0, pace: 0, go: 0, c: 0, tremble: 0, sway: 0, phase: 0, dip: 0, grow: 1, q: 0, phi: 0, open: false, calm: false, since: -1, y: 0, holdT: -1, freeT: 0,
       back: 0, led: false, look: new Float64Array(4),
       ps: null, sig: 0, g: null, strike: 0 };   // [C158] for pose(): the pose state, the signature's phase and data, strikeSeconds
     // [C132] hit flash: the hitTick last seen and the view time its flash started (a new one at most every flashGapSeconds)
     this.flashTick = new Int32Array(capacity).fill(-1);
     this.flashAt = new Float32Array(capacity).fill(-1e9);
     this.deathK = new Float32Array(capacity);   // [C132] death progress of the last frame (one-shot effects at thresholds)
+    this.landed = false;   // [C162] the monster being drawn hits the ground in this frame (lieRoot -> corpseDust)
     this.forceLod = -1;   // [C132] dev page only: 0 / 1 forces the model LOD (-1 = by the camera distance, the game)
     this.time = 0;
     this.drawn = 0;   // monsters drawn last frame (debug / dev page)
@@ -657,7 +665,10 @@ export class MonstersView {
       lean: a.lean * DEG_TO_RAD, tailSway: (a.tailSway ?? 0) * DEG_TO_RAD,
       leapX, leapZ,
       deathX, deathZ, deathFall,   // [C132]
-      moves, corpse: null,         // [C158] key poses of its own moves; corpse = compileCorpse of a model family with a death track
+      hops: hasHop(moves),         // [C162]
+      hasSac: boneIdx[BONE_INDEX.sac] >= 0,   // [C162] a sac that can swell (MOVE_EXTRA 'swell')
+      chains: null,                // [C162] anim.chains of a model family (monsterChains.js)
+      moves, corpse: null,       // [C158] key poses of its own moves; corpse = compileCorpse of a model family with a death track
       curlX, curlZ, curl: null,    // [C156] curl = compileCurl of a model family
       // [C111] wing beat (anim.flap { deg, hz }: z roll of armL / armR, opposite; 0 = none)
       flapDeg: (a.flap?.deg ?? 0) * DEG_TO_RAD, flapHz: a.flap?.hz ?? 0,
@@ -667,9 +678,10 @@ export class MonstersView {
   /**
    * [C80] A model family: bones (pivots + parents) from the GLB in parent-first order, anim / gait from the shape
    * (+ shape.model.anim), no procedural parts; one InstancedMesh per LOD sharing one material and one bone texture.
+   * cap = rows (bodies drawn at most): one per pool slot; [C163] HunterFlyers makes its own family with a row per flyer
    * @returns compiled family (as compileFamily) + .model { tex, data, mat, lods: [{ mesh, a, b, n }] }, or null
    */
-  compileModelFamily(shape, model) {
+  compileModelFamily(shape, model, cap = this.capacity) {
     const bonesDef = {};
     let left = Object.keys(model.bones);
     while (left.length) {
@@ -687,7 +699,7 @@ export class MonstersView {
       else {
         this.gait ??= new MonsterGait(this.capacity, this.cfg.animalGait);
         const ik = new Set([BONE_INDEX.body]);
-        for (const l of fam.limbs.legs) { ik.add(l.leg); ik.add(l.shin); if (l.paw) ik.add(l.pawBone); }
+        for (const l of fam.limbs.legs) { ik.add(l.leg); ik.add(l.shin); if (l.paw) ik.add(l.pawBone); if (l.toe >= 0) ik.add(l.toe); }
         for (const bn of fam.bones) bn.ik = ik.has(bn.index);   // frames from MonsterGait.solve, not from the pose
       }
     } else if (shape.gait === 'animal' && anim.animal) fam.animal = this.compileAnimal(anim.animal, bonesDef);   // [C119]
@@ -696,6 +708,8 @@ export class MonstersView {
       fam.corpse = compileCorpse({ position: g.position, monInfo: g.monInfo }, bonesDef, fam.limbs, anim.death);
       this.corpse ??= new MonsterDeath(this.capacity);
     }
+    fam.chains = compileChains(anim.chains, bonesDef, (n) => BONE_INDEX[n]);   // [C162]
+    if (fam.chains) this.chains ??= new MonsterChains(this.capacity);
     if (anim.curl) {   // [C156]
       const cc = this.cfg.animalGait.curl, geo = model.lods[0].attributes;
       fam.curl = compileCurl(anim.curl, cc, { position: geo.position, monInfo: geo.monInfo, index: model.lods[0].index }, bonesDef);
@@ -709,7 +723,6 @@ export class MonstersView {
         });
       }
     }
-    const cap = this.capacity;
     // 4 texels (matrix columns) per bone, one row per pool slot; [C153] only up to the family's last bone of
     // MONSTER_BONES (a model without the C153 bones keeps the 19 of C119: the Defense textures did not grow)
     let last = 0;
@@ -869,6 +882,38 @@ export class MonstersView {
     return mat;
   }
 
+  /**
+   * [C166] The ground of a big map (its data as loaded: planet / setting / ground) for the burrower's clods: the colour of
+   * the surface where they fly off - the last ground rect containing the point, else the base, as MapGround surfaceAt
+   * (roads and the split aside) - colorA / colorB of the planet's surface recipe mixed by view.sig.clodGroundMix.
+   * null or a map without ground = clodColor everywhere. ArenaView calls it once its map is built. Built once here, the
+   * callback allocates nothing.
+   */
+  setMapGround(arena) {
+    const sv = this.sigView;
+    if (!sv) return;
+    const g = arena?.ground;
+    if (!arena?.planet || !g) { sv.setGroundColor(null); return; }
+    const pal = resolveMapEnvironment(MAP_PLANETS, MAP_SETTINGS, arena).ground.surfaces;
+    const mix = sv.cfg.clodGroundMix;
+    const tone = (name) => {
+      const s = pal?.[name];
+      return s ? new THREE.Color(s.colorA).lerp(new THREE.Color(s.colorB), mix) : null;
+    };
+    const base = tone(g.base);
+    const rects = (g.rects ?? []).map((r) => ({ x0: r.x - r.w / 2, x1: r.x + r.w / 2, z0: r.z - r.d / 2, z1: r.z + r.d / 2, c: tone(r.surface) }))
+      .filter((r) => r.c !== null);
+    sv.setGroundColor((x, z, out) => {
+      for (let i = rects.length - 1; i >= 0; i--) {
+        const r = rects[i];
+        if (x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1) { out.copy(r.c); return true; }
+      }
+      if (!base) return false;
+      out.copy(base);
+      return true;
+    });
+  }
+
   /** New round: forget animation state */
   reset() {
     this.animId.fill(0);
@@ -911,7 +956,11 @@ export class MonstersView {
         const boss = e.v === 1;
         const fl = this.fluid[e.b];
         if (fl) this.fluidDeath(e, fl, t, mk && mk.id === e.u ? mk : null, y);   // [C132] burst + pool of its fluid
-        else fx.splat(e.x, y, e.z, (boss ? cfg.bossDeathIchor : cfg.deathIchor) * k, this.ichorColor[e.b], this.fxSizeOf(e.a, e.u, e.b));
+        else {
+          const s = this.fxSizeOf(e.a, e.u, e.b);
+          fx.splat(e.x, y, e.z, (boss ? cfg.bossDeathIchor : cfg.deathIchor) * k, this.ichorColor[e.b],
+            t.hunt ? s : Math.min(s, cfg.deathIchorSizeMax), s);   // [C162] a boss flies apart in pieces, not in giant boxes
+        }
         fx.burst(e.x, y, e.z, (boss ? cfg.bossDeathSparks : cfg.deathSparks) * k);
         break;
       }
@@ -1000,6 +1049,7 @@ export class MonstersView {
     n.ps = ps;   // [C158]
     n.back = n.led && ps.exact ? 0 : (1 - alpha) * this.sim.dt;   // [C157] a client's timers belong to the frame itself
     n.walk = frozen ? 0 : lerp(ps.pWalk, ps.walk, a);
+    n.pace = lerp(ps.pPace, ps.pace, a);   // [C162]
     n.tremble = type.hunt ? TREMBLE_GIANT_DEG : TREMBLE_DEG;
     n.sway = type.hunt ? IDLE_SWAY_GIANT_DEG : IDLE_SWAY_DEG;   // [C158]
     n.go = ps.go;
@@ -1071,7 +1121,28 @@ export class MonstersView {
     const g = clamp((k - D.goneFrom) / Math.max(1e-3, 1 - D.goneFrom), 0, 1);
     const fwd = this.corpse.fwdOf(slot, m.id) * (1 - smooth(clamp(k / Math.max(1e-3, D.poseIn), 0, 1)));   // out of a lunge
     _root.setPosition(x - Math.sin(yaw) * fwd, lift - D.goneShare * m.height * g * g, z - Math.cos(yaw) * fwd);
-    this.deathFx(m, k, T.hit >= 0 ? T.hit : D.fall[1], x, z, x, z, slot, frozen, dt);
+    const hit = T.hit >= 0 ? T.hit : D.fall[1];
+    if (this.def.types[m.type].hunt) { this.deathFx(m, k, hit, x, z, x, z, slot, frozen, dt); return; }
+    this.landed = !frozen && this.deathK[slot] < hit && k >= hit;   // [C162] Defense: corpseDust, once it is known where it lies
+    this.deathK[slot] = k;
+  }
+
+  /**
+   * [C162] A Defense monster has hit the ground: dust out from under the edge of the lying body (its bones are in _frames), not over
+   * it - low small puffs all round, so the corpse stays in sight
+   */
+  corpseDust(m) {
+    const fx = this.effects;
+    if (!fx || !this.rng) return;
+    const D = this.cfg.death;
+    const a = _frames[BONE_INDEX.body].elements, b = _frames[BONE_INDEX.head].elements;
+    const size = D.lieDustSize * Math.max(0.5, m.height / this.cfg.fxRefHeight), r = m.radius * D.lieDustRing;
+    const turn = this.rng.next() * TAU;
+    for (let i = 0; i < D.lieDustPuffs; i++) {
+      const ang = turn + (i / D.lieDustPuffs) * TAU, c = Math.cos(ang), s = Math.sin(ang);
+      const u = c * (b[12] - a[12]) + s * (b[14] - a[14]) > 0 ? 1 : 0;   // round the head on its side, round the body on the other
+      fx.smoke(lerp(a[12], b[12], u) + c * r, D.lieDustLift, lerp(a[14], b[14], u) + s * r, 1, size);
+    }
   }
 
   /** [C132] One-shot effects of a death by the share k: hit = it lands at (lx, lz) (dust / a splash), later bubbles in the water */
@@ -1182,6 +1253,13 @@ export class MonstersView {
       const cu = fam.curl !== null && this.curlState(fam, m, slot, x, z, size, frozen ? 0 : dt, dying) ? this.curl : null;
       if (cu) hp.fwd = hp.fwd * (1 - cu.a) + cu.fwd;
       const bent = cu !== null && cu.k > 0;
+      _hop[EX.HOP] = 0; _hop[EX.AHEAD] = 0;
+      if (fam.hops && !dying) {   // [C162] a move that leaves the ground: where the whole monster is in it, as spotAt
+        _hop.fill(0);
+        playMove(fam, m, type, attackOf(m, type, this.def), st, k, now.calm, now.holdT, chewOf(this.hv), now.since, rules.strikeSeconds);
+        addMoves(fam, now.ps, m.sig | 0, now.since, type.sig, rules.strikeSeconds, -now.back, _hopPose, _hopPose, _hopPose, _hop);
+        hp.lift += Math.max(0, _hop[EX.HOP]) * size; hp.fwd += _hop[EX.AHEAD] * size * width;
+      }
       // [C153] jointed legs: the feet step also while the monster is off screen; crouch / lean / thrust go to the body
       if (fam.limbs) this.limbState(fam, m, type, st, k, hp, growing, slot, x, z, yaw, size, frozen ? 0 : dt);
 
@@ -1259,26 +1337,30 @@ export class MonstersView {
       }
       _root.multiply(_s.makeScale(w * hp.sw, size * hp.sy, w * hp.sw));   // [C112] sw / sy: a rolling ball (1 otherwise)
       if (lies) {   // [C158] every bone from MonsterDeath
-        const low = _ex[EX.LOW];
+        const low = _ex[EX.LOW], cape = !!fam.limbs && fam.limbs.cape !== null && fam.limbs.cape !== undefined;
+        if (cape) this.gait.hang(fam.limbs, slot, frozen ? 0 : dt, time, x, z, yaw, w, 0, low, _poseX, _poseZ, _poseR);   // [C162]
         const F = this.corpse.solve(fam, slot, m.id, frozen ? 0 : dt, low, _ex[EX.LIMP], _ex[EX.SPREAD], this.gait,
           _root.elements[12], _root.elements[14], yaw, w, _poseX, _poseY, _poseZ, _poseR);
+        if (cape) { const o = BONE_INDEX.body * FRAME; this.gait.bodyAt[slot * 2] = F[o + 10]; this.gait.bodyAt[slot * 2 + 1] = F[o + 11]; }   // [C162]
         for (let i = 0; i < fam.bones.length; i++) {
           const o = fam.bones[i].index * FRAME;
           _t.set(F[o], F[o + 1], F[o + 2], F[o + 9], F[o + 3], F[o + 4], F[o + 5], F[o + 10],
             F[o + 6], F[o + 7], F[o + 8], F[o + 11], 0, 0, 0, 1);
           _frames[fam.bones[i].index].multiplyMatrices(_root, _t);
         }
+        if (this.landed) { this.landed = false; this.corpseDust(m); }   // [C162]
       } else if (fam.limbs) {   // [C153] body and legs from the IK
         if (fam.moves) moveBody(fam.limbs, _ex, _lim);   // [C158] as spotAt
+        if (fam.limbs.cape) this.gait.hang(fam.limbs, slot, frozen ? 0 : dt, time, x, z, yaw, w, walk, 0, _poseX, _poseZ, _poseR);   // [C162]
         this.gait.fwd = _ex[EX.FWD];
-        this.gait.thrust = m.state === MONSTER_STATE.BITE_HOLD ? 0 : hp.fwd / (w * hp.sw);   // [C157] as spotAt
+        this.gait.thrust = m.state === MONSTER_STATE.BITE_HOLD ? 0 : hp.fwd / (w * hp.sw) - _hop[EX.AHEAD];   // [C157] as spotAt
         this.gait.solve(fam.limbs, slot, x - Math.sin(yaw) * hp.fwd, z - Math.cos(yaw) * hp.fwd, yaw, w * hp.sw, size * hp.sy,
           hp.lift + (cu ? cu.lift : 0), _lim.low, _lim.free, _lim.tuck, _lim.splay, _poseX, _poseY, _poseZ, _poseR);
       }
       const root = bent ? _unit : _root;   // [C156] bent: the bones stay in unit space, the shader applies the root
       if (fam.corpse && !dying) {   // [C158] where the death has to start from
         const F = this.gait?.out, o = BONE_INDEX.body * FRAME;
-        if (fam.limbs) this.corpse.remember(slot, m.id, F[o + 9], F[o + 10], F[o + 11], hp.tilt, hp.fwd);
+        if (fam.limbs) this.corpse.remember(slot, m.id, F[o + 9], F[o + 10] + Math.max(0, _hop[EX.HOP]), F[o + 11], hp.tilt, hp.fwd);
         else this.corpse.remember(slot, m.id, 0, 0, 0, hp.tilt, hp.fwd);
       }
       for (let i = 0; i < (lies ? 0 : fam.bones.length); i++) {
@@ -1314,6 +1396,8 @@ export class MonstersView {
       const dieK = dying ? smooth(k) * (fall || lies ? cfg.death.darkShare : cfg.dieDarkShare) : 0;
       const growth = tier.growth;
 
+      if (fam.chains) this.chains.hang(fam.chains, slot, m.id, frozen ? 0 : dt, _frames, yaw, lies ? Math.min(0, _root.elements[13]) : 0, _ex[EX.WHIP]);   // [C162]
+      if (_ex[EX.SWELL] !== 0 && fam.hasSac) _frames[BONE_INDEX.sac].multiply(_s.makeScale(1 + _ex[EX.SWELL], 1 + _ex[EX.SWELL], 1 + _ex[EX.SWELL]));   // [C162]
       if (mf) this.drawModel(mf, slot, this.palette[m.type][m.tier] ? m.tier : 0, pal, detail, warnK, flash, dieK);
       for (let i = 0; i < fam.parts.length; i++) {   // procedural pieces (none on a model family)
         const p = fam.parts[i];
@@ -1383,7 +1467,7 @@ export class MonstersView {
     this.drawn = drawn;
     if (this.weakMesh?.visible) this.updateWeakSpots();
     this.sigView?.update(dt, alpha, frozen);   // [C112] tentacles, second heads, cracks, trails
-    this.rangedView?.update(dt, alpha, frozen);   // [C113] pools, balls, columns, flyers, beams, roar, flash
+    this.rangedView?.update(dt, alpha, frozen, camera);   // [C113] pools, balls, columns, flyers, beams, roar, flash
   }
 
   /**
@@ -1505,11 +1589,15 @@ export class MonstersView {
     } else {   // [C157] the simulation's formula; [C112] the ball stand-in: legs drawn in as it curls
       const sq = this.sigView ? this.sigView.cfg.ballSquash : 1;
       const ball = rolling ? (sq < 1 ? clamp((1 - hp.sy) / (1 - sq), 0, 1) : 1) : -1;
-      limbCarry(L, st, k, growing || st === S.EMERGE || m.y < 0, m.sig === SIG.ROLL_CURL, a, fam.curl ? fam.curl.legs : 0, ball, hp, _lim);
+      // [C166 QA] still under the ground by the DRAWN height (now.y, as hp.lift), not the tick's m.y: on the last tick of a
+      // rise m.y is 0 but half way it is still below, and a lift < 0 on standing feet would read as a leap's wind-up crouch
+      limbCarry(L, st, k, growing || st === S.EMERGE || this.now.y < 0, m.sig === SIG.ROLL_CURL, a, fam.curl ? fam.curl.legs : 0, ball, hp, _lim);
     }
     _lim.leaps = m.atk >= 0 && !!type.attacks && type.attacks[m.atk].hunt === HUNT_ATTACK.LEAP;
     const w = size * this.widthModel[m.type];
-    g.follow(slot, this.now.c, this.now.go, this.now.dip, this.now.look);   // [C157]
+    g.ahead = _hop[EX.AHEAD] * w;   // [C162]
+    if (fam.hops && _lim.mode === FEET.GROUND) _lim.mode = g.hopMode(slot, hopFree(_hop[EX.HOP]));
+    g.follow(slot, this.now.c, this.now.go, this.now.dip, this.now.look, this.now.pace);   // [C157]
     g.step(L, slot, dt, x, z, yaw, w, (m.speed || type.speed) * this.cfg.speedRefShare, _lim.mode, this.cfg.jumpMeters, this.time);
   }
 

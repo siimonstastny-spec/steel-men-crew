@@ -134,7 +134,7 @@ export function cleanNetLoadout(v) {
     if (!id) return null;
     out[slot] = id;
   }
-  const cosmetics = cleanCosmeticsShape(v.cosmetics);
+  const cosmetics = cleanCosmeticsShape(v.cosmetics);   // [C177] an older client's head / headSkin arrive as headSet / makeup
   if (cosmetics) out.cosmetics = cosmetics;
   return out;
 }

@@ -51,6 +51,7 @@ import { aircraftRules, prepareAircraftType, initAircraft, placeAircraft, stepAi
 import { SF_KIND, SF_TEAMS, armCap } from './steelfrontWorld.js';
 import { awardKill, KILL, coreExposed } from './steelfront.js';
 import { noteVehicleHit } from './steelfrontAssist.js';   // [C148 r2] Steelfront assists (leaf module)
+import { vehicleArmor } from './armorMods.js';            // [C180] armour ignored / shot off (leaf module)
 
 /** Short names of events.js SURFACE.VEHICLE and EV.VEHICLE_* (the fields are documented there) */
 export const SURFACE_VEHICLE = SURFACE.VEHICLE;
@@ -266,6 +267,7 @@ function createVehicle(index, u, def, plan) {
     spawnTick: -1,             // [C95 QA] tick it came into play (round start / spawn action); -1 = waiting offstage
     air: false,                // [C97] an aircraft (aircraft.js initAircraft adds its fields)
     prevY: 0,                  // [C97] y of the last tick (view: an aircraft's height changes)
+    auraRate: 0,               // [C180] + fire rate of a command aura over it (partMechanics.js stepParts)
   };
   if (u.air === true) initAircraft(v, u, plan);
   return v;
@@ -309,6 +311,7 @@ export function createVehicles(sim, balance) {
 
 /** A vehicle back on its spawn point, whole (reset, spawn) */
 function placeVehicle(sim, v) {
+  v.auraRate = 0;   // [C180]
   const s = v.spawn;
   v.alive = true;
   v.hp = v.maxHp;
@@ -1444,7 +1447,7 @@ function stepWeapons(sim, v, R, dt) {
     }
     if (clear === 0) continue;
     fireWeapon(sim, v, k);
-    v.cooldown[k] = w.interval;
+    v.cooldown[k] = v.auraRate > 0 ? w.interval / (1 + v.auraRate) : w.interval;   // [C180] under a command aura
     v.burstLeft[k] = w.burst - 1;
     v.burstTimer[k] = R.burstInterval;
   }
@@ -1491,7 +1494,7 @@ export function stepVehicles(sim, dt) {
 export function damageVehicle(sim, v, zone, amount, shooter, kind, x, y, z) {
   if (!v.alive || !(amount > 0) || sim.winnerTeam >= 0 || v.invulnerable) return false;
   if (shooter >= 0 && sim.mechs[shooter]?.neutral === true && v.team === 0) return false;   // sides.js sideIgnoresHit
-  const dmg = amount * (v.def.taken[kind] ?? 1);
+  const dmg = amount * (v.def.taken[kind] ?? 1) * vehicleArmor(sim, v, kind);   // [C180] drill fist / rivets (1 = none)
   v.hp -= dmg;
   v.hitTick = sim.tick;
   v.lastHitBy = shooter;
@@ -1564,6 +1567,7 @@ export function hashVehicles(sim, add) {
     add(v.alive ? 1 : 0); add(v.offstage ? 1 : 0); add(v.routeIndex); add(v.hold); add(v.spawnTick);
     add(v.targetKind); add(v.target); add(v.thinkTimer); add(v.prefer); add(v.stuckTimer);
     for (let k = 0; k < v.cooldown.length; k++) { add(v.cooldown[k]); add(v.burstLeft[k]); add(v.burstTimer[k]); }
+    if (v.auraRate > 0) add(v.auraRate);   // [C180]
     if (v.air) hashAircraft(v, add);   // [C97]
     if (sim.vehicles.waves) { add(v.lane); add(v.deathTick); }   // [C124] Steelfront pool (campaign: the hash as before)
   }

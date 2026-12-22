@@ -135,6 +135,7 @@ export const NET_SESSION = {
   interpDelayMs: 100,       // client: render this far behind the newest snapshot (interpolation)
   snapshotBuffer: 32,       // client: decoded snapshots kept (ring)
   extrapolateMaxMs: 250,    // client: beyond the newest snapshot, extrapolate at most this long
+  teleportSpeed: 150,       // [C180] client: a mech that moved faster than this (m/s) between two snapshots blinked: no slide
   clientEventQueue: 1024,   // client: received events waiting for the render clock (ring; overflow drops the oldest)
   cmdHistoryTicks: 64,      // client: own commands kept (ring by tick) for the redundant resend
   maxRttMs: 10000,          // client: RTT samples above this are garbage
@@ -259,7 +260,7 @@ export const NET_LINK = {
 
 /** Binary protocol quantisation (src/net/protocol.js) */
 export const NET_QUANT = {
-  version: 43,             // protocol version in every packet header; bump on any wire change (2 = teams, C7 phase B;
+  version: 45,             // protocol version in every packet header; bump on any wire change (2 = teams, C7 phase B;
                             // 3 = arm shield HP, C7c; 4 = exact weapon timers of the recipient's own mech, C7c;
                             // 5 = arm raise / raiseIdle / swingTimer / raiseShot, C13;
                             // 6 = per-mech stats targetsDestroyed / partsLegs / partsTorso / partsArm, C15;
@@ -387,6 +388,14 @@ export const NET_QUANT = {
                             //      a v41 peer would predict / resolve differently
                             // 43 = [C157] monster record + u8 step cycle x monsterCycleSteps after its yaw (14 B, was 13):
                             //      the weak spots follow the walking body (src/sim/monsterPose.js cycleOf / followCycle)
+                            // 44 = [C170] jetpack flight curve in seconds (src/sim/activeAbilities.js "flight curve"):
+                            //      the running move of the active section + u16 actGo ms, u16 actTail ms after the apex
+                            //      (the way waits at an obstacle near the start / the landing); a v43 peer flies differently
+                            // 45 = [C180] new parts: per mech a part section after the active one (u8 flags | reactor heat |
+                            //      beam ramp | harpoon; protocol.js writeParts), a projectile's kind byte carries its look
+                            //      (PROJ_STYLE << 4), own timers + u8 boosted | (1) f64 auraRate, reactorHeat, reactorIdle, events 111-113
+                            //      (STOMP, BLINK, HARPOON: u = target id u32), FIRE c = muzzle of a double cannon, AUX_FIRE d = 5
+                            //      (drone, c = its place in the salvo)
   // [C113] status strengths (slow leg share, blind, ink, sway): uint8 of STATUS_STEPS (sim/monsterSig.js, one value; round 2)
   rfxRadiusScale: 4,        // [C113] zone radius: uint8 of 25 cm (up to 63 m)
   rfxMaxZones: 32,          // [C113] zones / flyers a snapshot carries at most (the pools: ARENA_DEFENSE.hunter.ranged)

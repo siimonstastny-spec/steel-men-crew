@@ -28,7 +28,7 @@ export function createInterpState() {
   }
   const projectiles = [];
   for (let i = 0; i < NET_SESSION.maxSnapshotProjectiles; i++) {
-    projectiles.push({ id: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, kind: 0, owner: -1, team: 0 });
+    projectiles.push({ id: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, kind: 0, style: 0, owner: -1, team: 0 });   // [C180] style
   }
   // [C26] Defense: monsters by host pool slot (active = in the pool), the newer snapshot's Defense section
   const monsters = [];
@@ -42,6 +42,8 @@ export function createInterpState() {
     monsterCount: 0, monsters, defense: null,
   };
 }
+
+const BLINK_SHOWN = 0.5;   // [C180] share of the time between two snapshots at which a blinking mech changes its place
 
 /** [C157] Shorter way from step cycle a to b (both 0..1, a circle) */
 const cycleDiff = (a, b) => { const d = b - a; return d - Math.round(d); };
@@ -339,6 +341,13 @@ export class ClientSession {
         o.speed = lerp(ma.speed, mb.speed, alpha);
         o.strafeSpeed = lerp(ma.strafeSpeed, mb.strafeSpeed, alpha);
       }
+      // [C180] a blink between the two snapshots: it stands on one side or the other, never slides across the map
+      const jump = Math.max(1, b.tick - a.tick) * dtSim * NET_SESSION.teleportSpeed;
+      const jx = mb.x - ma.x, jz = mb.z - ma.z;
+      if (jx * jx + jz * jz > jump * jump) {
+        const m = extrap || alpha >= BLINK_SHOWN ? mb : ma;
+        o.x = m.x; o.z = m.z;
+      }
       // [C86] height over the ground (a jump, a roof): interpolated; extrapolation / a respawn keep the newer value
       o.alt = ma.alive !== mb.alive || extrap ? mb.act.alt : lerp(ma.act.alt, mb.act.alt, alpha);
     }
@@ -348,7 +357,7 @@ export class ClientSession {
     for (let i = 0; i < np; i++) {
       const pb = b.projectiles[i];
       const o = out.projectiles[i];
-      o.id = pb.id; o.vx = pb.vx; o.vy = pb.vy; o.vz = pb.vz; o.kind = pb.kind; o.owner = pb.owner; o.team = pb.team;
+      o.id = pb.id; o.vx = pb.vx; o.vy = pb.vy; o.vz = pb.vz; o.kind = pb.kind; o.style = pb.style; o.owner = pb.owner; o.team = pb.team;
       let pa = null;
       if (!extrap && a !== b) {
         for (let j = 0; j < a.projCount; j++) if (a.projectiles[j].id === pb.id) { pa = a.projectiles[j]; break; }

@@ -7,13 +7,17 @@
 //   radio.update(dt);  radio.clear();  radio.dispose();
 //
 // Placement: bottom centre between the touch sticks, under the crosshair (CAMPAIGN_RADIO.bottomShare / widthShare): it never
-// covers the crosshair or the touch controls. Settings (settings.audio): `radio` false = no window (the queue and the voice hook
+// covers the crosshair or the touch controls. [C172 radio] In the mission HUD (placement 'hud') the window follows the HUD's
+// layout that Hud publishes on the same root (hudFit.publishHudFit / HUD_FIT_EVENT): hudFit.placeRadio picks its top and
+// width clear of the crosshair group, arm readouts, torso / legs rows and touch buttons - measured at each message and HUD
+// layout change, never per frame. Settings (settings.audio): `radio` false = no window (the queue and the voice hook
 // still run), `subtitleSize` = text size (CAMPAIGN_SUBTITLE_SCALE). The look is the HUD glass panel (.smc-panel of arenaStyles.js).
 import { CAMPAIGN_RADIO, CAMPAIGN_SUBTITLE_SCALE } from '../../config/campaignUi.js';
 import { SUBTITLE_SIZES } from '../../config/audio.js';
 import { PORTRAIT_IMAGE_BASE } from '../../config/portraits.js';
 import { getCampaign, getSettings, onSettingsChange } from '../../core/Profile.js';
 import { messageSeconds, playVoice, resolveSpeaker, speakerText, stopVoice, validSpeaker } from './speakers.js';
+import { createRadioPlace, HUD_FIT_EVENT, placeRadio, publishedHudFit } from '../cockpit/hudFit.js';   // [C172 radio]
 
 const CSS = `
 .smc-radio { position: absolute; left: 50%; transform: translateX(-50%); pointer-events: none; display: flex; justify-content: center;
@@ -93,6 +97,18 @@ export class Radio {
     layer.style.opacity = '0';
     root.appendChild(layer);
     this.layer = layer;
+    this.boxEl = box;
+    // [C172 radio] placed by the HUD's layout (root = the element the Hud lives in); the cutscene radio keeps its CSS place
+    this.root = placement === 'cutscene' ? null : root;
+    this.place = createRadioPlace();
+    this.placedTop = NaN;
+    this.placedLeft = NaN;
+    this.heightOf = (w) => {   // made once: the window's height at width w (a layout read; message start / HUD change only)
+      this.layer.style.width = `${w}px`;
+      return this.boxEl.offsetHeight;
+    };
+    this.onHudFit = () => { if (this.current) this.#placeInHud(); };
+    this.root?.addEventListener(HUD_FIT_EVENT, this.onHudFit);
     this.faceEl = face;
     this.nameEl = name;
     this.textEl = text;
@@ -107,6 +123,29 @@ export class Radio {
     const size = SUBTITLE_SIZES.includes(a.subtitleSize) ? a.subtitleSize : 'medium';
     this.layer.style.setProperty('--smc-radio-s', String(CAMPAIGN_SUBTITLE_SCALE[size] ?? 1));
     this.#writeOpacity(true);
+    if (this.current) this.#placeInHud();   // [C172 radio] another text size = another height
+  }
+
+  /**
+   * [C172 radio] Top and width of the window in the mission HUD for the message on screen (hudFit.placeRadio); nothing
+   * before the HUD has published a layout (the CSS place at bottomShare stays). Style written only when a value changed.
+   */
+  #placeInHud() {
+    const pub = this.root ? publishedHudFit(this.root) : null;
+    if (!pub || !this.layer) return;
+    const P = placeRadio(pub.o, pub.out, this.heightOf, this.place, this.cfg);
+    const top = Math.round(P.top), left = Math.round(P.left);
+    this.layer.style.width = `${Math.round(P.width)}px`;   // heightOf left the last tried width
+    if (top !== this.placedTop || left !== this.placedLeft) {
+      if (Number.isNaN(this.placedTop)) {   // first HUD placement: from the CSS place (bottom centre) to own px
+        this.layer.style.bottom = 'auto';
+        this.layer.style.transform = 'none';
+      }
+      this.placedTop = top;
+      this.placedLeft = left;
+      this.layer.style.top = `${top}px`;
+      this.layer.style.left = `${left}px`;
+    }
   }
 
   /** New campaign data / save (names, portraits) */
@@ -177,6 +216,7 @@ export class Radio {
       voice };   // [C114] seconds of the dub line (null = subtitle only)
     this.state = STATE.SHOW;
     this.time = 0;
+    this.#placeInHud();   // [C172 radio] this text's size
     this.#writeOpacity(false);
   }
 
@@ -214,6 +254,8 @@ export class Radio {
     stopVoice(this);   // [C114]
     this.offSettings?.();
     this.offSettings = null;
+    this.root?.removeEventListener(HUD_FIT_EVENT, this.onHudFit);   // [C172 radio]
+    this.root = null;
     this.queue.length = 0;
     this.layer?.remove();
     this.layer = null;

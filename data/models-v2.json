@@ -8,8 +8,10 @@
     "Pelvis": "pelvis", "ThighL": "thigh", "ThighR": "thigh", "ShinL": "shin", "ShinR": "shin", "FootL": "foot", "FootR": "foot",
     "Torso": "torso", "Upper": "upper", "Fore": "fore", "Fist": "fist"
   },
+  "_newParts": "[C179] The 16 NM1 parts (user 2026-12-20) were copied straight from ../steel-mans/blender/v2/export/<faction>/new-parts/ (tools/sync-manifest.json), so index.json does not list them; data/loadout.json rtsParts.enable switches them on. Two keys per faction exist for them: nodeNames = mesh prefixes of newer RTS exports (Earth2_, Mars2_, Venus2_, Mercury2_) mapped back to the names of the older files (X2_, Y2_, Z2_, W2_), so the head pattern, the pivot nodes and data/cosmetics.json `replaces` hold for both (src/view/assets/MechV2.js v2NodeName; a later sync of the older files with the new prefixes needs no change here). segmentAliasByFile = wrong extras 'node' of one file. props = files that are no body part (part id -> file), used by the effects of block C181. The cockpit eye of the faction fits all four new torsos (ray cast on the GLB triangles 2026-12-21: Command, DroneSwarm, Reactor 45/45 free, Harpoon 44/45, the rim of its port in view), so there is no eyeByTorso.",
   "factions": {
     "earth": {
+      "nodeNames": [{ "from": "^Earth2(V?)_Earth(?=[A-Z]2RT_)", "to": "X2$1_X" }, { "from": "^Earth2(V?)_", "to": "X2$1_" }],
       "_comment": "Earth: origin = the pelvis / torso mount (feet at y -21.5). Pivots = the empty nodes X2_PIV_* of the files (checked against them on load, dev/models-v2-test.html); pelvis / waist at the origin as in the RTS pose check (LegsBasicEarth_V2_pose.py).",
       "joints": {
         "pelvis": { "at": [0, 0, 0] },
@@ -39,6 +41,10 @@
         "Jetpack.torso": "earth/TorsoJetpackEarth.glb",
         "RepairAuto.torso": "earth/TorsoRepairAutoEarth.glb",
         "Observer.torso": "earth/TorsoObserverEarth.glb",
+        "Damper.legs": "earth/LegsDamperEarth.glb",
+        "Command.torso": "earth/TorsoCommandEarth.glb",
+        "CannonTwin.arm": { "armL": "earth/ArmCannonTwinEarthR.glb", "armR": "earth/ArmCannonTwinEarthL.glb" },
+        "CannonMagnetic.arm": { "armL": "earth/ArmCannonMagneticEarthR.glb", "armR": "earth/ArmCannonMagneticEarthL.glb" },
         "SwordKatana.arm": { "armL": "earth/ArmSwordKatanaEarthR.glb", "armR": "earth/ArmSwordKatanaEarthL.glb" },
         "Shield.arm": { "armL": "earth/ArmShieldEarthR.glb", "armR": "earth/ArmShieldEarthL.glb" },
         "RocketVolley.arm": { "armL": "earth/ArmRocketVolleyEarthR.glb", "armR": "earth/ArmRocketVolleyEarthL.glb" },
@@ -50,6 +56,7 @@
       "weaponArms": { "rapid": "GunIonPulse.arm", "projectile": "CannonTank.arm", "missile": "RocketVolley.arm", "melee": "SwordKatana.arm", "laser": "GunIonPulse.arm" }
     },
     "venus": {
+      "nodeNames": [{ "from": "^Venus2(V?)_", "to": "Z2$1_" }],
       "_comment": "Venus: ground at y 0. Pivots = Z2_PIV_* (upper case); pelvis = hip height (Venus_V2_pose.py), waist = extras waist_pivot of Z2_T_Core0 (Blender (0, -0.1, 21.5)).",
       "joints": {
         "pelvis": { "at": [0, 20.2, 0.1] },
@@ -78,6 +85,10 @@
         "Flak.torso": "venus/TorsoFlakVenus.glb",
         "Lightened.torso": "venus/TorsoLightenedVenus.glb",
         "CannonsPlasma.torso": "venus/TorsoCannonsPlasmaVenus.glb",
+        "Phase.legs": "venus/LegsPhaseVenus.glb",
+        "DroneSwarm.torso": "venus/TorsoDroneSwarmVenus.glb",
+        "WhipPlasma.arm": { "armL": "venus/ArmWhipPlasmaVenusR.glb", "armR": "venus/ArmWhipPlasmaVenusL.glb" },
+        "OrbPlasma.arm": { "armL": "venus/ArmOrbPlasmaVenusR.glb", "armR": "venus/ArmOrbPlasmaVenusL.glb" },
         "HandElectric.arm": { "armL": "venus/ArmHandElectricVenusR.glb", "armR": "venus/ArmHandElectricVenusL.glb" },
         "ShieldEnergy.arm": { "armL": "venus/ArmShieldEnergyVenusR.glb", "armR": "venus/ArmShieldEnergyVenusL.glb" },
         "CannonPlasma.arm": { "armL": "venus/ArmCannonPlasmaVenusR.glb", "armR": "venus/ArmCannonPlasmaVenusL.glb" },
@@ -86,9 +97,11 @@
         "BladePlasma.arm": { "armL": "venus/ArmBladePlasmaVenusR.glb", "armR": "venus/ArmBladePlasmaVenusL.glb" },
         "SniperPlasma.arm": { "armL": "venus/ArmSniperPlasmaVenusR.glb", "armR": "venus/ArmSniperPlasmaVenusL.glb" }
       },
+      "props": { "DroneSwarm.torso": "venus/DroneSwarmVenus.glb" },
       "weaponArms": { "rapid": "RifleArc.arm", "projectile": "CannonPlasma.arm", "missile": "CannonPlasma.arm", "melee": "BladePlasma.arm", "laser": "SniperPlasma.arm" }
     },
     "mars": {
+      "nodeNames": [{ "from": "^Mars2(V?)_", "to": "Y2$1_" }],
       "_comment": "Mars: ground at y 0, no pivot nodes in the files. Pivots from the RTS modeller's library (blender/v2/parts/variants/mars/mars_lib.py PIVOTS, Blender (x, y, z) -> glTF (x, z, -y)): shoulder / elbow / knee from the Basic scripts; wrist / ankle estimated there; hip x moved to the thigh's centre (lib 2.3 = the pelvis edge, thighs x 1.35..5.57) - ESTIMATED, verify in dev/anim-lab.html. pelvis = hip height, waist = between pelvis top (22.25) and torso bottom (21.9). Arm*MarsL files (formerly Left*) = +x = Crew armL.",
       "joints": {
         "pelvis": { "at": [0, 20.2, 0.3] },
@@ -117,6 +130,10 @@
         "Bastion.torso": "mars/TorsoBastionMars.glb",
         "Ergonomic.torso": "mars/TorsoErgonomicMars.glb",
         "MissileShoulder.torso": "mars/TorsoMissileShoulderMars.glb",
+        "Stomp.legs": "mars/LegsStompMars.glb",
+        "Harpoon.torso": "mars/TorsoHarpoonMars.glb",
+        "FistDrill.arm": { "armL": "mars/ArmFistDrillMarsL.glb", "armR": "mars/ArmFistDrillMarsR.glb" },
+        "GunRivet.arm": { "armL": "mars/ArmGunRivetMarsL.glb", "armR": "mars/ArmGunRivetMarsR.glb" },
         "Hammer.arm": { "armL": "mars/ArmHammerMarsL.glb", "armR": "mars/ArmHammerMarsR.glb" },
         "Shield.arm": { "armL": "mars/ArmShieldMarsL.glb", "armR": "mars/ArmShieldMarsR.glb" },
         "GunMini.arm": { "armL": "mars/ArmGunMiniMarsL.glb", "armR": "mars/ArmGunMiniMarsR.glb" },
@@ -129,7 +146,10 @@
     },
     "mercury": {
       "_comment": "Mercury: ground at y 0, no pivot nodes, no head (cabin in the torso). Pivots from blender/v2/parts/variants/mercury/mercury_lib.py PIVOTS (= Mercury_V2_detail_tex.py, the approved robot); pelvis = hip height, waist = estimate. 'PelviL' = a typo of the RTS builder for the pelvis (mercury-variants-v2.md question 2): alias below.",
+      "nodeNames": [{ "from": "^Mercury2(V?)_", "to": "W2$1_" }],
       "segmentAlias": { "PelviL": "Pelvis" },
+      "_segmentAliasByFile": "[C179] the RTS export marks the reactor's heat pipes and ribs of this torso as 'Fore' although they sit on the chest (x 1.3..2.3, y 26..27)",
+      "segmentAliasByFile": { "mercury/TorsoReactorMercury.glb": { "Fore": "Torso" } },
       "joints": {
         "pelvis": { "at": [0, 19.8, 1.0] },
         "waist": { "at": [0, 21.5, 1.0] },
@@ -157,6 +177,10 @@
         "Lightbending.torso": "mercury/TorsoLightbendingMercury.glb",
         "GunsLaser.torso": "mercury/TorsoGunsLaserMercury.glb",
         "DeflectorPhoton.torso": "mercury/TorsoDeflectorPhotonMercury.glb",
+        "Cooling.legs": "mercury/LegsCoolingMercury.glb",
+        "Reactor.torso": "mercury/TorsoReactorMercury.glb",
+        "BeamMelter.arm": { "armL": "mercury/ArmBeamMelterMercuryR.glb", "armR": "mercury/ArmBeamMelterMercuryL.glb" },
+        "SpearPhoton.arm": { "armL": "mercury/ArmSpearPhotonMercuryR.glb", "armR": "mercury/ArmSpearPhotonMercuryL.glb" },
         "SniperLaser.arm": { "armL": "mercury/ArmSniperLaserMercuryR.glb", "armR": "mercury/ArmSniperLaserMercuryL.glb" },
         "DiscLaser.arm": { "armL": "mercury/ArmDiscLaserMercuryR.glb", "armR": "mercury/ArmDiscLaserMercuryL.glb" },
         "LauncherPhoton.arm": { "armL": "mercury/ArmLauncherPhotonMercuryR.glb", "armR": "mercury/ArmLauncherPhotonMercuryL.glb" },

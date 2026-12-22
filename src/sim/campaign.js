@@ -574,6 +574,16 @@ function stepObjective(sim, i, dt) {
   }
 }
 
+/** [C168] Every group of t.groups in the match and out (an empty one counts as gone; all of them empty = emptyOk) */
+function groupsDestroyed(sim, t) {
+  let units = 0;
+  for (let n = 0; n < t.groups.length; n++) {
+    if (!groupDestroyed(sim, t.groups[n])) return false;
+    units += sim.campaign.plan.groups[t.groups[n]].count;
+  }
+  return units > 0 || t.emptyOk;
+}
+
 /** Does trigger t's condition hold now (level: it stays true once met) */
 function triggerMet(sim, t) {
   const cs = sim.campaign;
@@ -584,10 +594,12 @@ function triggerMet(sim, t) {
     case TRIG.OBJ_DONE: return cs.obj[t.a] === OBJ_STATE.DONE;
     case TRIG.OBJ_START: return cs.obj[t.a] !== OBJ_STATE.IDLE;
     case TRIG.OBJ_FAILED: return cs.obj[t.a] === OBJ_STATE.FAILED;
+    case TRIG.GROUP_SPAWNED: return cs.spawned[t.a] === 1;   // [C168]
     // [C98 QA V5] a group / unit that is not in the plan (count 0: if / ifFlag off, an effect took it; a unit index past a
     // smaller count) was never there to be destroyed: its trigger fires only with emptyOk (at once then). Objectives
     // still count an empty group as destroyed (groupDestroyed).
     case TRIG.GROUP_DESTROYED:
+      if (t.groups !== null) return groupsDestroyed(sim, t);   // [C168]
       if (cs.plan.groups[t.a].count === 0) return t.emptyOk === true;
       return groupDestroyed(sim, t.a);
     case TRIG.UNIT_DESTROYED: {
@@ -892,7 +904,10 @@ export function stepCampaign(sim, dt) {
       cs.trig[i] = TRIG_STATE.DELAY;
       cs.trigTime[i] = 0;
     } else cs.trigTime[i] += dt;
-    if (cs.trigTime[i] >= t.delay) { cs.trig[i] = TRIG_STATE.FIRED; fireTrigger(sim, t); }
+    if (cs.trigTime[i] >= t.delay) {
+      for (let k = t.from; k < t.to; k++) cs.trig[k] = TRIG_STATE.FIRED;   // [C168] with its other conditions (or): it fires once
+      fireTrigger(sim, t);
+    }
   }
   if (sim.result !== 0) return;
   // won: every required objective that applies (not switched off by a flag) is done

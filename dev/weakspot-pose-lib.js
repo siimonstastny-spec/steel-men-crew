@@ -10,6 +10,9 @@
 import { MONSTER_BONES } from '../src/view/assets/monsterShapes.js';
 import { curlPoint, curlHeight, PIECE } from '../src/view/monsterCurl.js';
 import { POSE_BONES, createPoseState, resetPose, stepMonsterPose } from '../src/sim/monsterPose.js';
+import { BIPED_KEYS } from '../src/sim/monsterBiped.js';   // [C162]
+import { QUAD_KEYS } from '../src/sim/monsterQuad.js';
+import { TORSO_KEYS } from '../src/sim/monsterTorso.js';
 import { MONSTER_STATE, pinJitter, holdPose } from '../src/sim/monsters.js';
 import { HUNT_ATTACK, SIG_KIND } from '../src/sim/defenseWorld.js';
 import { SIG } from '../src/sim/monsterSig.js';
@@ -66,7 +69,7 @@ export function poseRecord(fam, types) {
     if (!Array.isArray(fam.anim[mv])) continue;
     moves[mv] = fam.anim[mv].map((key) => {
       const o = {};
-      for (const k of Object.keys(key)) if (k === 'at' || k === 'hard' || k === 'low' || k === 'fwd' || need.has(k)) o[k] = key[k];
+      for (const k of Object.keys(key)) if (k === 'at' || k === 'hard' || k === 'low' || k === 'fwd' || k === 'hop' || k === 'ahead' || need.has(k)) o[k] = key[k];
       return o;
     });
   }
@@ -90,6 +93,15 @@ export function poseRecord(fam, types) {
     r.limbs.stride = L.stride.map((v) => round(v));
     r.limbs.duty = L.duty.map((v) => round(v));
     r.limbs.gaitAt = L.gaitAt;
+    if (L.biped || L.quad || L.torso) {   // [C162] the keys of monsterBiped / Quad / Torso.js as written; of the postures only the bones above
+      const an = fam.anim.animal, o = r.limbs[L.biped ? 'biped' : L.quad ? 'quad' : 'torso'] = {};
+      for (const k of L.biped ? BIPED_KEYS : L.quad ? QUAD_KEYS : TORSO_KEYS) {
+        if (an[k] === undefined || k === 'arms' || k === 'blades') continue;
+        if (k !== 'stand' && k !== 'walk' && k !== 'run') { o[k] = an[k]; continue; }
+        o[k] = {};
+        for (const b of Object.keys(an[k])) if (need.has(b)) o[k][b] = an[k][b];
+      }
+    }
     r.limbs.sac = L.sac ? { bob: round(L.sac.bob), roll: round(L.sac.roll), lag: round(L.sac.lag) } : null;
     r.limbs.legs = L.legs.map((l) => {
       const o = { side: l.side, aft: l.aft, off: l.off.map((v) => round(v)), P: l.P.map((v) => round(v)), F: l.F.map((v) => round(v)),
@@ -252,8 +264,11 @@ function script(type, def, R) {
     go('kutálení: náraz', { ...B, sig: SIG.ROLL_CRASH, sec: g.crashSeconds });
     go('kutálení: po něm', { state: S.RECOVER, sec: 0.5 });
   } else if (g && g.kind === SIG_KIND.BURROW) {
-    go('zahrabání', { ...B, sig: SIG.BURROW_DIG, sec: 1.2, y: (k) => -type.height * k });
-    go('výskok ze země', { ...B, sig: SIG.BURROW_SURFACE, sec: 0.6, y: (k) => -type.height * (1 - k) });
+    // [C166] depth as monsters.js stepDig / stepRise (crouch first, then down by digEase; up by riseEase)
+    const SG = R.hunter.signatures, D = type.height + SG.hideMargin;
+    const dive = (k) => (g.digCrouch < 1 ? Math.max(0, (k - g.digCrouch) / (1 - g.digCrouch)) : 0);
+    go('zahrabání', { ...B, sig: SIG.BURROW_DIG, sec: g.digSeconds, y: (k) => -D * Math.pow(dive(k), SG.digEase) });
+    go('výskok ze země', { ...B, sig: SIG.BURROW_SURFACE, sec: g.surfaceSeconds, y: (k) => -D * Math.pow(1 - k, SG.riseEase) });
     go('po výskoku', {});
   } else if (g && g.kind === SIG_KIND.TAIL) {   // [C158]
     for (let i = 0; i < 2; i++) {   // the second time cut short

@@ -251,11 +251,11 @@ async function main() {
     await tick();
     check(getProgress().active.armL === 'RocketVolley.arm' && chip(1).classList.contains('sel'), 'Load in the confirmation loads slot 2');
     // [C66 QA B1] same parts, other cosmetics: the tap still loads the slot (its cosmetics) and the preview camera shows the whole mech
-    updateProgress((p) => { p.active = { ...p.active, cosmetics: { head: 'qa_other_head' } }; });
-    workshop.cosFocus = 'head';   // as after picking a head cosmetic
+    updateProgress((p) => { p.active = { ...p.active, cosmetics: { headSet: 'qa_other_head' } }; });   // [C177] slot headSet
+    workshop.cosFocus = 'headSet';   // as after picking a head cosmetic
     chip(1).click();
     await tick();
-    check(!getProgress().active.cosmetics?.head && !document.querySelector('.confirm-backdrop') && workshop.cosFocus === null,
+    check(!getProgress().active.cosmetics?.headSet && !document.querySelector('.confirm-backdrop') && workshop.cosFocus === null,
       'same parts + other cosmetics: tap loads the slot cosmetics (no question), camera back on the whole mech', JSON.stringify(getProgress().active.cosmetics ?? null));
     wEl.querySelector('[data-ws="rename"]').click();
     let input = document.querySelector('.ws-name-dialog input[data-name="1"]');

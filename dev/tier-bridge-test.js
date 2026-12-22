@@ -203,7 +203,8 @@ async function main() {
   section('4. Level');
   const excluded = new Set(B.excludedSets ?? stats.rules.tiers.excludedSets ?? []);
   // [C146 round 3, review] the same arms as the catalog's calibration (bridgeArms: no excluded set, no area, ground)
-  const guarded = Object.values(catalog.parts).filter((p) => p.weapon && !excluded.has(p.set) && ruledArm(stats, p));
+  // [C179] parts added later (data/loadout.json rtsParts.enable, part.added) do not set the level
+  const guarded = Object.values(catalog.parts).filter((p) => p.weapon && !p.added && !excluded.has(p.set) && ruledArm(stats, p));
   const mean = guarded.reduce((s, p) => s + sustainedDps(catalog.weapons[p.weapon.id]), 0) / guarded.length;
   check(Math.abs(mean - B.meanDps) < 0.5, `mean Crew sustained DPS of the ${guarded.length} guarded arms = meanDps ${B.meanDps}`, f2(mean));
   check(guarded.every((p) => Math.abs(sustainedDps(catalog.weapons[p.weapon.id]) - p.weapon.value * catalog.bridge.dpsPerEff * (B.typeWeight?.[p.weapon.type] ?? 1)) < 0.05 * Math.max(1, p.weapon.sustainedDps)),
@@ -238,6 +239,29 @@ async function main() {
   const c3 = buildCatalog({ stats: s3, loadout, balance, models });
   const drift = guarded.filter((p) => Math.abs(c3.parts[p.id].weapon.sustainedDps - p.weapon.sustainedDps) > 0.05);   // ratio 4 decimals + round2
   check(drift.length === 0, `every RTS weapon x${GLOBAL} damage -> the Crew arm DPS stay (calibration to meanDps)`, drift.map((p) => p.set).join(', '));
+
+  section('5b. [C179] Parts added later (rtsParts.enable)');
+  const enabled = loadout.rtsParts?.enable ?? [];
+  check(enabled.length > 0 && enabled.every((id) => catalog.parts[id]?.added === true)
+    && Object.values(catalog.parts).every((p) => !p.added || enabled.includes(p.id)), `the ${enabled.length} listed parts are in the catalog and marked as added`);
+  const none = clone(loadout);
+  none.rtsParts = { enable: [] };
+  const c4 = buildCatalog({ stats, loadout: none, balance, models });
+  const olds = Object.keys(c4.parts);
+  check(olds.length === Object.keys(catalog.parts).length - enabled.length
+    && olds.every((id) => JSON.stringify(c4.parts[id]) === JSON.stringify(catalog.parts[id]))
+    && Object.keys(c4.weapons).every((id) => JSON.stringify(c4.weapons[id]) === JSON.stringify(catalog.weapons[id])),
+  `the ${olds.length} older parts and their weapons are the same with and without the added ones`);
+  // the added arms at 5 x their RTS damage would pass the older higher tiers: they are held under them, nothing else moves
+  const s5 = clone(stats);
+  for (const id of enabled) for (const w of s5.parts[id.split('.')[0]].arm?.weapons ?? []) for (const k of ['physical', 'energy']) if (w.damage?.[k] > 0) w.damage[k] *= 5;
+  const c5 = buildCatalog({ stats: s5, loadout, balance, models });
+  const bad5 = violations(c5, s5, B).filter((s) => !s.endsWith('(RTS data)'));
+  check(bad5.length === 0 && olds.every((id) => JSON.stringify(c5.parts[id]) === JSON.stringify(catalog.parts[id])),
+    'much stronger added arms stay under the older higher tiers, the older arms do not move', bad5.join('; '));
+  const wrong = clone(loadout);
+  wrong.rtsParts = { enable: ['Nope.arm', 'GunMini'] };
+  check(buildCatalog({ stats, loadout: wrong, balance, models }).warnings.filter((w) => w.startsWith('rtsParts.enable')).length === 2, 'an unknown id in the list = a catalog warning');
 
   section('6. Before / after (tables below)');
   for (const f of catalog.factionIds) table(catalog, stats, loadout, balance, f);

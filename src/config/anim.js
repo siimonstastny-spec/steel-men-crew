@@ -63,7 +63,9 @@ export const ANIM_RIG = {
   // src/config.js SHOT_ORIGIN_V2.socketPattern). Mechs whose arm file has none (Earth GunIonPulse / RocketVolley /
   // CannonTank) fall back to muzzleReach: mount joint + axisGltf x reach (V2 file units, an estimate measured from the
   // Earth weapon arms, docs/notes/c121-anim-v2.md)
-  muzzleSocket: /^socket_(Muzzle|Missile|Rocket|Laser|LaserLeg|PlasmaLeg|PlasmaGun|Flak|Howitzer|Arc|Torch|EMP)_/i,
+  // [C181] + Orb (plasma ball between the fingers). socket_Drill / Spike / Whip / Harpoon are no launch points: a melee arm
+  // has no mount (nothing asks for its muzzle) and the harpoon flies from the torso - data/partNodes.json `points` uses them
+  muzzleSocket: /^socket_(Muzzle|Missile|Rocket|Laser|LaserLeg|PlasmaLeg|PlasmaGun|Flak|Howitzer|Arc|Torch|EMP|Orb)_/i,
   muzzleReach: { forearm: 7, fist: 3, top: 5, heavy: 7 },
   // Crew weapon type -> mount when the drawn arm set has no rules.anim.rig entry (Basic arm with a gun: bots by type)
   mountOfType: { rapid: 'forearm', projectile: 'forearm', missile: 'top', laser: 'fist' },
@@ -77,6 +79,29 @@ export const ANIM_RIG = {
     claw: ['claw_grab', 'claw_rake'],
     shield: ['shield_bash'],
     shieldMars: ['shieldMars_bash'],
+    // [C181] families of the new parts (extraRig below), not in rules.anim.meleeHitTypes: one clip each, so the variant the
+    // simulation picks does not change the look. whip = over the head and down (the links lash: src/anim/partMotion.js)
+    drill: ['fist_jab'],
+    spear: ['aim_forearm'],
+    whip: ['blunt_overhead'],
+  },
+  // [C181] clip marks (s, armPhase) of a family instead of the RTS sections: a tool on the FOREARM must point ahead at the
+  // blow. At the jab's own strike.to the forearm is still folded (a drill there points 56 deg up), 0.05 s later it is
+  // stretched (18 deg); the spear uses the forearm aim: from half raised (ready) up to level (hit, 6 deg), held to `end`
+  meleeMarks: {
+    drill: { hit: 0.47 },
+    spear: { raiseFrom: 0, ready: 0.14, hit: 0.32, end: 0.5 },
+  },
+  // [C181] rules.anim.rig entries the RTS data does not have yet (parts of block C179), same shape; an RTS entry wins
+  extraRig: {
+    CannonTwin: { arm: { mount: 'forearm', recoil: 'cannon' } },
+    CannonMagnetic: { arm: { mount: 'forearm', recoil: 'cannon' } },
+    GunRivet: { arm: { mount: 'forearm', recoil: 'cannon' } },
+    OrbPlasma: { arm: { mount: 'forearm', recoil: 'cannon' } },
+    BeamMelter: { arm: { mount: 'forearm', recoil: 'beam' } },
+    FistDrill: { arm: { melee: 'drill' } },
+    SpearPhoton: { arm: { melee: 'spear' } },
+    WhipPlasma: { arm: { melee: 'whip' } },
   },
   recoilOfMount: { forearm: 'rapid', fist: 'beam', top: 'rocket', heavy: 'heavy' },   // RTS ANIM_V2.recoilOfMount
   recoilRapidHold: 1.5,                       // rapid recoil loops while the last shot is younger than this x the interval
@@ -94,6 +119,15 @@ export const ANIM_RIG = {
   // speed, docs/notes/c139-pre-release-fixes.md); 8 steps = knee within 0.6 deg, the ankle within ~4 cm along the leg
   legIk: { kneeMaxDeg: 145, hipPitchMinDeg: -115, hipPitchMaxDeg: 50, iterations: 24, coarseIterations: 8,
     rollEpsilon: 1e-5, epsilon: 1e-9 },
+};
+
+/**
+ * [C181] Moving nodes of the mech parts (src/view/PartNodes.js, src/view/fx/PartFx.js): the table is data/partNodes.json,
+ * counts and allowed motions per graphics level are GRAPHICS.partNodes (src/config/graphics.js).
+ */
+export const PART_NODES = {
+  dataPath: 'data/partNodes.json',   // from the project root (MODEL_ROOT_URL)
+  freshShotSeconds: 0.35,            // s: a shot first seen older than this (joined / hidden mech) is not played as a new one
 };
 
 /**

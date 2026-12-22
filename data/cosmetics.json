@@ -1,11 +1,11 @@
 {
-  "_comment": "STEEL MEN: Crew cosmetics (block C18). Looks only: the simulation never reads them. slots = the slots of a loadout (only `head` has items now; back / shoulderL / shoulderR are ready for the first items). items[]: id (i18n cosmetic.<id>.name / .desc), slot, model (GLB path from the project root; origin = the base centre on the mount point, +Y up, forward like the RTS models; materials body* and team* - team* is multiplied by the team paint), placeholder (built-in shape drawn while the GLB is missing: bunnyEars), factions (null = every faction, else a list of faction ids earth / mars / venus / mercury), price { currency: free | premium, amount } (premium = real money later, shown as Soon for now), tags. fit.<model type>.<slot> = { offset [x, y, z] in RTS model units, scale, rotation [x, y, z] degrees } on top of the mount point (head = top centre of the head node *_Head, else the top of the torso). The RTS models are not changed (the sync would overwrite them). [C63] slot headSkin = a skin over the head, worn together with the head slot. An item may have `kind` (mount = default, a piece on a mount point; shell = a GLB in the coordinates of the V2 torso file, drawn as it is on the head group; replace = a shell that hides the torso meshes in `replaces`) and `variants` per mech model type (data/models.json mechTypes id: earth / venus / mars / mercury) { model, kind, replaces, emissive (the GLB glows; low graphics drop it), modelSet (v2 = drawn on V2 models only, an M1 model draws nothing) }; team paint of every piece (mount and shell) = a material named team* or with extras runtimeColor 'team-palette'; a faction whose model type has no variant is not offered the item. fit is tuned on the V2 heads (C63; anchor = top centre of the V2_Head group, Mercury = the cabin).",
+  "_comment": "STEEL MEN: Crew cosmetics (block C18). Looks only: the simulation never reads them. slots = the slots of a loadout ([C177, user 2026-12-20] headSet = head gear, one piece worn: ears, horns, gentleman ...; makeup = a skin over the head (skull), worn with anything; back / shoulderL / shoulderR are ready for the first items; old stored keys head / headSkin are migrated: src/config/cosmetics.js COSMETIC_SLOT_RENAMES; the mount point of a slot = COSMETIC_SLOT_ANCHOR, headSet and makeup -> anchor head). items[]: id (i18n cosmetic.<id>.name / .desc), slot, model (GLB path from the project root; origin = the base centre on the mount point, +Y up, forward like the RTS models; materials body* and team* - team* is multiplied by the team paint), placeholder (built-in shape drawn while the GLB is missing: bunnyEars, demonHorns), factions (null = every faction, else a list of faction ids earth / mars / venus / mercury), price { currency: free | premium, amount } (premium = real money later, shown as Soon for now), tags, [C175] fx { type: flames } (looks only: flames lick out of the piece's empty nodes fire_L_<n> / fire_R_<n>, node +Y = the flame direction, extras fireScale 0..1 = size; the placeholder has the same points; graphics full = flames + sparks, reduced = fewer flames, minimal = none; the horn's glow is its material emission, kept on every graphics level: an item with fx is never dimmed, on minimal it burns without flames). [C175] An item may have its own fit per mech model type, items[].fit.<model type> = { offset, scale, rotation } (same meaning as below); it wins over fit.<model type>.<slot> for that item only (demon_horns: values of blender/cosmetics/build_demon_horns.py HORN_FIT, docs/notes/c174-horns-model.md). fit.<model type>.<slot> = { offset [x, y, z] in RTS model units, scale, rotation [x, y, z] degrees } on top of the slot's mount point (anchor head = top centre of the head node *_Head, else the top of the torso). The RTS models are not changed (the sync would overwrite them). [C63] slot makeup (was headSkin until C177) = a skin over the head, worn together with the headSet slot. An item may have `kind` (mount = default, a piece on a mount point; shell = a GLB in the coordinates of the V2 torso file, drawn as it is on the head group; replace = a shell that hides the torso meshes in `replaces`) and `variants` per mech model type (data/models.json mechTypes id: earth / venus / mars / mercury) { model, kind, replaces, emissive (the GLB glows; low graphics drop it), modelSet (v2 = drawn on V2 models only, an M1 model draws nothing) }; team paint of every piece (mount and shell) = a material named team* or with extras runtimeColor 'team-palette'; a faction whose model type has no variant is not offered the item. fit is tuned on the V2 heads (C63, re-tuned C173 with blender/cosmetics/build_bunny_ears.py -- review; anchor = top centre of the V2_Head group, Mercury = the cabin). [C173] bunny_ears materials: body = the outer shell, inner = the inner cup, a fixed light pink that is never painted (so not team* and no runtimeColor).",
   "version": 1,
-  "slots": ["head", "headSkin", "back", "shoulderL", "shoulderR"],
+  "slots": ["headSet", "makeup", "back", "shoulderL", "shoulderR"],
   "items": [
     {
       "id": "bunny_ears",
-      "slot": "head",
+      "slot": "headSet",
       "model": "models/cosmetics/bunny_ears.glb",
       "placeholder": "bunnyEars",
       "factions": null,
@@ -13,8 +13,45 @@
       "tags": ["ears", "fun"]
     },
     {
+      "id": "demon_horns",
+      "slot": "headSet",
+      "model": "models/cosmetics/demon_horns.glb",
+      "placeholder": "demonHorns",
+      "factions": null,
+      "price": { "currency": "free", "amount": 0 },
+      "fx": { "type": "flames" },
+      "fit": {
+        "earth":   { "offset": [0, -0.9, -0.1], "scale": 1.45, "rotation": [0, 0, 0] },
+        "venus":   { "offset": [0, -0.45, 0],   "scale": 1.7,  "rotation": [0, 0, 0] },
+        "mars":    { "offset": [0, -0.8, 0],    "scale": 2.05, "rotation": [0, 0, 0] },
+        "mercury": { "offset": [0, -0.3, 0.6],  "scale": 2.6,  "rotation": [0, 0, 0] }
+      },
+      "tags": ["horns", "demon", "fire"]
+    },
+    {
+      "id": "gentleman",
+      "slot": "headSet",
+      "kind": "mount",
+      "model": null,
+      "variants": {
+        "earth":   { "model": "models/cosmetics/gentleman_earth.glb",   "modelSet": "v2" },
+        "venus":   { "model": "models/cosmetics/gentleman_venus.glb",   "modelSet": "v2" },
+        "mars":    { "model": "models/cosmetics/gentleman_mars.glb",    "modelSet": "v2" },
+        "mercury": { "model": "models/cosmetics/gentleman_mercury.glb", "modelSet": "v2" }
+      },
+      "factions": null,
+      "price": { "currency": "free", "amount": 0 },
+      "fit": {
+        "earth":   { "offset": [0, 0, 0], "scale": 1, "rotation": [0, 0, 0] },
+        "venus":   { "offset": [0, 0, 0], "scale": 1, "rotation": [0, 0, 0] },
+        "mars":    { "offset": [0, 0, 0], "scale": 1, "rotation": [0, 0, 0] },
+        "mercury": { "offset": [0, 0, 0], "scale": 1, "rotation": [0, 0, 0] }
+      },
+      "tags": ["hat", "fun"]
+    },
+    {
       "id": "skull",
-      "slot": "headSkin",
+      "slot": "makeup",
       "kind": "shell",
       "model": null,
       "variants": {
@@ -27,12 +64,27 @@
       "factions": ["earth", "venus", "mercury", "mars"],
       "price": { "currency": "free", "amount": 0 },
       "tags": ["skull", "skin"]
+    },
+    {
+      "id": "bunny_makeup",
+      "slot": "makeup",
+      "kind": "shell",
+      "model": null,
+      "variants": {
+        "earth":   { "model": "models/cosmetics/bunny_makeup_earth.glb",   "modelSet": "v2" },
+        "venus":   { "model": "models/cosmetics/bunny_makeup_venus.glb",   "modelSet": "v2" },
+        "mercury": { "model": "models/cosmetics/bunny_makeup_mercury.glb", "modelSet": "v2" },
+        "mars":    { "model": "models/cosmetics/bunny_makeup_mars.glb",    "modelSet": "v2" }
+      },
+      "factions": null,
+      "price": { "currency": "free", "amount": 0 },
+      "tags": ["bunny", "fun"]
     }
   ],
   "fit": {
-    "earth": { "head": { "offset": [0, -0.15, -0.6], "scale": 1.7, "rotation": [0, 0, 0] } },
-    "venus": { "head": { "offset": [0, -0.2, 0], "scale": 2.3, "rotation": [0, 0, 0] } },
-    "mars": { "head": { "offset": [0, -0.3, 0], "scale": 2.3, "rotation": [0, 0, 0] } },
-    "mercury": { "head": { "offset": [0, -0.15, -0.3], "scale": 2.0, "rotation": [0, 0, 0] } }
+    "earth": { "headSet": { "offset": [0, -0.5, -1.0], "scale": 1.7, "rotation": [0, 0, 0] } },
+    "venus": { "headSet": { "offset": [0, -0.6, -0.3], "scale": 1.8, "rotation": [0, 0, 0] } },
+    "mars": { "headSet": { "offset": [0, -0.4, -0.3], "scale": 1.9, "rotation": [0, 0, 0] } },
+    "mercury": { "headSet": { "offset": [0, -0.1, 0.5], "scale": 2.0, "rotation": [0, 0, 0] } }
   }
 }

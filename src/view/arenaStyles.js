@@ -9,6 +9,8 @@
 // its sizes come from ARENA_HUD.fit.tl (the fit computes with the same numbers). No smc-narrow class any more.
 
 import { CROSSHAIRS, CROSSHAIR_SHAPES, ARENA_HUD, DEFENSE_HUD, AUX_HUD } from '../config.js';   // [C60] DEFENSE_HUD.service colours, [C85] AUX_HUD
+import { HUD_COMPASS } from '../config.js';   // [C164] world direction in the torso / legs panel
+import { HUD_ARM_SHIELD } from '../config.js';   // [C172] arm shield durability row
 
 const TL = ARENA_HUD.fit.tl;
 
@@ -68,6 +70,10 @@ export const ARENA_CSS = `
 .smc-twist-legs { position: absolute; left: 50%; bottom: -4px; width: 2px; height: 8px; margin-left: -1px; background: #8fa0b0; }
 .smc-twist-torso { position: absolute; left: 50%; bottom: 0; width: 10px; height: 10px; margin-left: -5px;
   border: 2px solid #e6e9ec; border-bottom: none; }
+/* [C164] world direction beside the twist bar (absolute: the panel keeps the size ARENA_HUD.fit.tc* computes with) */
+.smc-compass { position: absolute; right: ${HUD_COMPASS.panel.rightPx}px; top: 50%; transform: translateY(-50%);
+  font-size: ${HUD_COMPASS.panel.fontPx}px; font-weight: 600; line-height: 1; white-space: nowrap; }
+.smc-compass-minor { opacity: ${HUD_COMPASS.panel.minorOpacity}; }
 
 /* --- crosshair and arm status --- */
 .smc-cross { position: absolute; left: 50%; top: 50%; width: 0; height: 0; scale: var(--smc-hud-s); transform-origin: 0 0; }
@@ -182,6 +188,16 @@ export const ARENA_CSS = `
   text-shadow: 0 0 2px rgba(0, 0, 0, 0.95), 0 0 4px rgba(0, 0, 0, 0.7); scale: var(--smc-hud-t); transform-origin: 0 100%; }
 .smc-arm.smc-lost { color: #8a8e92; text-decoration: line-through; }
 .smc-arm.smc-lost .smc-fill { background: transparent; }
+/* [C172] durability of the arm's shield under its state: a bar with the text on it, as high as the fit reserves
+   (ARENA_HUD.fit.crossArmShieldPx incl. the margin); a lost arm shows only its own state */
+.smc-arm > .smc-arm-shield { position: relative; box-sizing: border-box; margin-top: ${HUD_ARM_SHIELD.panel.marginTopPx}px;
+  height: ${ARENA_HUD.fit.crossArmShieldPx - HUD_ARM_SHIELD.panel.marginTopPx}px;
+  line-height: ${ARENA_HUD.fit.crossArmShieldPx - HUD_ARM_SHIELD.panel.marginTopPx}px; font-size: ${HUD_ARM_SHIELD.panel.fontPx}px;
+  letter-spacing: 0; text-align: center; background: rgba(0, 0, 0, 0.45); text-shadow: 0 0 2px #000, 0 0 2px #000; }
+.smc-arm > .smc-arm-shield .smc-fill { background: ${HUD_ARM_SHIELD.panel.color}; opacity: ${HUD_ARM_SHIELD.panel.fillOpacity}; }
+.smc-arm-shield span { position: relative; }
+.smc-arm-shield.smc-broken { color: ${HUD_ARM_SHIELD.panel.brokenColor}; }
+.smc-arm.smc-lost > .smc-arm-shield { display: none; }
 
 /* --- block C4: lock (crosshair ring, marker states) --- */
 .smc-lockring { position: absolute; left: -24px; top: -24px; width: 48px; height: 48px; border-radius: 50%; --p: 0%;
